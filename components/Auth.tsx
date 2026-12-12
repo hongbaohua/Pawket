@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Cat, Mail, Lock, Loader2, CheckCircle2 } from 'lucide-react';
+import { Mail, Lock, Loader2, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../lib/supabaseClient';
 
 // 登入畫面：一般帳號密碼登入。第一次用「註冊」建立帳號，之後直接用「登入」，
@@ -55,10 +55,11 @@ const Auth: React.FC = () => {
   return (
     <div className="min-h-screen bg-[#FFFBF5] flex items-center justify-center p-6">
       <div className="w-full max-w-md bg-white rounded-[40px] shadow-xl shadow-orange-50/50 border border-orange-50 p-10 flex flex-col items-center text-center">
-        <div className="w-16 h-16 bg-gradient-to-br from-amber-300 to-orange-400 rounded-2xl flex items-center justify-center shadow-lg shadow-orange-100 text-white mb-6">
-          <Cat className="w-9 h-9" />
-        </div>
-        <h1 className="text-2xl font-extrabold text-slate-700 mb-1">Paw<span className="text-amber-500">ket</span> 喵喵財庫</h1>
+        <img src="/pawket-app-icon.svg" alt="" className="w-16 h-16 rounded-[22.5%] shadow-lg shadow-orange-100 mb-6" />
+        <h1 className="mb-1 flex items-center gap-2">
+          <img src="/pawket-wordmark.svg" alt="Pawket" className="h-9 w-auto" />
+          <span className="text-2xl font-extrabold text-slate-700">喵喵財庫</span>
+        </h1>
         <p className="text-xs font-bold text-slate-300 mb-2">讓每一分錢都變成可愛的形狀 ✨</p>
 
         {status === 'signedUpPendingConfirm' ? (

@@ -1069,8 +1069,9 @@ const App: React.FC = () => {
           切換方向，不寫兩份重複的JSX。 */}
       <aside className="w-full h-16 lg:w-72 lg:h-auto bg-white flex flex-row lg:flex-col items-center lg:items-stretch fixed top-0 inset-x-0 lg:inset-x-auto lg:left-0 z-20 no-print transition-all shadow-[0_4px_20px_rgba(0,0,0,0.04)] lg:shadow-[8px_0_30px_rgba(0,0,0,0.02)] rounded-b-[24px] lg:rounded-b-none lg:rounded-r-[40px] lg:my-4 lg:ml-4 lg:h-[calc(100vh-32px)] border-b lg:border-b-0 lg:border-r border-orange-50 px-3 lg:px-0 gap-1 lg:gap-0">
         <div className="p-1 lg:p-8 flex items-center gap-3 shrink-0 cursor-pointer" onClick={() => setView('dashboard')} title="回到貓咪指揮中心">
-           <div className="w-9 h-9 lg:w-12 lg:h-12 bg-gradient-to-br from-amber-300 to-orange-400 rounded-xl lg:rounded-2xl flex items-center justify-center shadow-lg shadow-orange-100 text-white transform rotate-[-5deg] hover:rotate-0 transition-all duration-300"><Cat className="w-5 h-5 lg:w-7 lg:h-7" /></div>
-           <span className="font-extrabold text-2xl tracking-tight text-slate-700 hidden lg:block">Paw<span className="text-amber-500">ket</span></span>
+           {/* 2026-12-13 換成 Ivy 手繪重繪的正式 logo（品牌Logo\ 資料夾），取代原本 Lucide 的 Cat 圖示＋文字 */}
+           <img src="/pawket-app-icon.svg" alt="" className="w-9 h-9 lg:w-12 lg:h-12 shrink-0 shadow-lg shadow-orange-100 rounded-[22.5%] transform rotate-[-5deg] hover:rotate-0 transition-all duration-300" />
+           <img src="/pawket-wordmark.svg" alt="Pawket" className="h-8 w-auto hidden lg:block" />
         </div>
         <nav className="flex flex-row lg:flex-col flex-1 lg:py-6 gap-1 lg:gap-4 lg:space-y-0 px-1 lg:px-4 overflow-x-auto lg:overflow-visible relative">
           {/* 新增收支：故意放在側欄最上面、跟頁面導覽分開，不管現在在哪一頁(首頁/明細本/
