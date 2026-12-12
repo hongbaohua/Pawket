@@ -74,13 +74,19 @@ Task: Read a photo of a single receipt/itemized bill (convenience store receipt,
    as a short Traditional Chinese name (e.g. "7-ELEVEN", "全家便利商店", "五桐號"). If it's not legible or
    not printed, omit this field entirely — do not guess.
 
-7. **Combo / set-meal items (subItems)**: if a line on the receipt represents a bundled set (printed as
-   "套餐"/"combo"/"組合", or a priced line immediately followed by indented/listed component lines with
-   no separate prices of their own), extract it as ONE item whose \`subItems\` array lists the included
-   components. Only give a sub-item its own \`unitPrice\` if the receipt prints a distinct price for that
-   specific component; otherwise omit \`unitPrice\` for that sub-item (its cost is already included in the
-   parent combo item's own unitPrice/subtotal). Do NOT invent a breakdown for a plain single product —
-   only use \`subItems\` when the receipt itself visibly shows a bundle/breakdown relationship.
+7. **Add-ons and combo / set-meal items (subItems)**. The app computes an item's amount as
+   (item unitPrice + sum of priced subItems) × quantity, so a price must never be counted twice:
+   - **Add-ons / toppings / upgrades** attached to one product (e.g. a drink "珍珠奶茶 50" followed by
+     "+珍珠 10", "加大 +5", or a meal upgrade "+35"): extract ONE item for the product with its own base
+     price as \`unitPrice\`, and put each add-on in \`subItems\` with its own \`unitPrice\`. Unpriced options
+     (sugar/ice level, sauce choice) may also be listed as subItems without \`unitPrice\`.
+   - **Bundled set** ("套餐"/"combo"/"組合", or a priced line followed by indented component lines with no
+     prices of their own): ONE item with the set price as \`unitPrice\` and the components as subItems
+     WITHOUT \`unitPrice\`.
+   - If the receipt prints a set line AND separate prices for every component that add up to the set
+     price, set the item's \`unitPrice\` to 0 and give each component its price.
+   Do NOT invent a breakdown for a plain single product — only use \`subItems\` when the receipt itself
+   visibly shows an add-on or bundle relationship.
 `;
 
 const RECEIPT_RESPONSE_SCHEMA = {

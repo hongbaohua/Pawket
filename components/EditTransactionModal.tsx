@@ -136,6 +136,8 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
   const addSubItemRow = (parentIdx: number) => {
     setItems(prev => prev.map((it, i) => i === parentIdx ? { ...it, subItems: [...(it.subItems || []), { name: '' }] } : it));
     setExpandedSubItemsIdx(prev => new Set(prev).add(parentIdx));
+    // 加料時主品項自己的單價也要看得到（珍珠奶茶$50 那格），不然只看到加料、找不到主品項價錢填哪
+    setExpandedItemIdx(prev => new Set(prev).add(parentIdx));
   };
   const updateSubItemField = (parentIdx: number, subIdx: number, field: keyof TransactionItem, value: string) => {
     setItems(prev => prev.map((it, i) => {
@@ -153,15 +155,18 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
   const removeSubItemRow = (parentIdx: number, subIdx: number) => {
     setItems(prev => prev.map((it, i) => i === parentIdx && it.subItems ? { ...it, subItems: it.subItems.filter((_, si) => si !== subIdx) } : it));
   };
-  // 解散套餐：把子品項攤平回獨立的頂層品項，父層容器本身移除——給打包後反悔的退路。
+  // 拆成獨立品項：把加料/內含項目攤平回獨立的頂層品項——給打包後反悔的退路。
+  // 主品項自己有單價（例如珍珠奶茶$50＋珍珠$10）時主品項要留著，只有沒單價的套餐容器才移除，
+  // 不然攤平後主品項的錢就憑空不見了。
   const ungroupItem = (idx: number) => {
     setItems(prev => {
       const target = prev[idx];
       if (!target.subItems?.length) return prev;
-      // 套餐有份數(例如印10份)時，攤平後每個子品項的數量要乘上份數，合計金額才不會變少
+      // 有份數(例如印10份)時，攤平後每個子品項的數量要乘上份數，合計金額才不會變少
       const sets = target.quantity || 1;
       const flattened = sets === 1 ? target.subItems : target.subItems.map(sub => ({ ...sub, quantity: (sub.quantity || 1) * sets }));
-      return [...prev.slice(0, idx), ...prev.slice(idx + 1), ...flattened];
+      const keptParent = target.unitPrice != null ? [{ ...target, subItems: undefined }] : [];
+      return [...prev.slice(0, idx), ...keptParent, ...flattened, ...prev.slice(idx + 1)];
     });
   };
 
@@ -200,6 +205,22 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
       const rest = prev.filter((_, i) => !selectedForBundle.has(i));
       return [...rest, { name: bundleName.trim() || '套餐組合', subItems: bundled }];
     });
+    setSelectedForBundle(new Set());
+    setBundleName('');
+  };
+  // 併成加料（2026-12-13）：以前把加料分開寫成平行品項（珍珠奶茶 / 珍珠），勾起來後
+  // 「第一個勾的」當主品項、其他的變成它底下的加料，不用另外取套餐名。
+  const confirmMergeAsAddOns = () => {
+    const indices = [...selectedForBundle].sort((a, b) => a - b);
+    if (indices.length < 2) return;
+    const [mainIdx, ...addOnIdx] = indices;
+    setItems(prev => prev
+      .map((it, i) => i === mainIdx
+        ? { ...it, subItems: [...(it.subItems || []), ...addOnIdx.map(j => prev[j])] }
+        : it)
+      .filter((_, i) => !addOnIdx.includes(i)));
+    // 主品項排在所有被併掉的項目前面，索引不變，直接展開它的加料區
+    setExpandedSubItemsIdx(prev => new Set(prev).add(mainIdx));
     setSelectedForBundle(new Set());
     setBundleName('');
   };
@@ -277,7 +298,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
           quantity: it.quantity,
           subItems: it.subItems?.map(sub => ({ name: sub.name, unitPrice: sub.unitPrice, quantity: sub.quantity })),
         }))
-      : [{ name: receiptResult.mergedName, unitPrice: receiptResult.items.reduce((sum, it) => sum + it.unitPrice * it.quantity, 0), quantity: 1 }];
+      : [{ name: receiptResult.mergedName, unitPrice: receiptResult.items.reduce((sum, it) => sum + getItemAmount(it), 0), quantity: 1 }];
     const resultingItems = mode === 'replace' ? newItems : [...items, ...newItems];
     setItems(resultingItems);
     if (receiptResult.discounts.length > 0) {
@@ -514,8 +535,10 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
   // 這只是預設值，畫面上一律讓使用者自己確認/切換，不強制鎖死——代購/工作代墊實務上
   // 也不是100%只會照這個方向發生，鎖死猜錯了使用者反而沒地方修正（上一版就是這樣被
   // Ivy抓到代購方向猜錯）。
-  const defaultQuickSettleDirection = (type: 'none' | SpecialTag['type']): SharedExpenseParticipant['direction'] =>
-    type === 'proxy_purchase' ? 'i_owe_them' : 'they_owe_me';
+  // 2026-12-13補：這筆本身是「收入」（例如上海商銀收到一筆別人的錢、自己只是中轉站）時，
+  // 錢是先進來、之後要轉出去給對方，預設改成「我欠對方」，結清時產生的才會是支出。
+  const defaultQuickSettleDirection = (tagType: 'none' | SpecialTag['type'], txType: TransactionType = type): SharedExpenseParticipant['direction'] =>
+    tagType === 'proxy_purchase' || txType === 'income' ? 'i_owe_them' : 'they_owe_me';
   const [quickSettled, setQuickSettled] = useState(false);
   const [quickSettleDirection, setQuickSettleDirection] = useState<SharedExpenseParticipant['direction']>(defaultQuickSettleDirection(specialTagType));
   const [quickSettleMethod, setQuickSettleMethod] = useState<NonNullable<SharedExpenseParticipant['settleMethod']>>('現金');
@@ -528,8 +551,9 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
   // 「我欠對方」之後，又切回代購/工作代墊時殘留著不相關的手動選擇。使用者這次
   // 如果不同意猜測，切換之後還是可以再手動調整一次，不會被鎖死。
   useEffect(() => {
-    setQuickSettleDirection(defaultQuickSettleDirection(specialTagType));
-  }, [specialTagType]);
+    setQuickSettleDirection(defaultQuickSettleDirection(specialTagType, type));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [specialTagType, type]);
 
   // Validation State
   const [errors, setErrors] = useState<Record<string, boolean>>({});
@@ -608,11 +632,14 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
     if (!isNew) return; // 只在新增時自動推薦，編輯既有資料不要打亂使用者已經填好的東西
     const defaults = merchantDefaults[name];
     if (!defaults) return;
-    if (defaults.accountId && accounts.some(a => a.id === defaults.accountId && !a.isArchived)) setAccountId(defaults.accountId);
+    if (!accountTouchedRef.current && defaults.accountId && accounts.some(a => a.id === defaults.accountId && !a.isArchived)) setAccountId(defaults.accountId);
     if (defaults.paymentChannel) setPaymentChannel(defaults.paymentChannel);
-    if (defaults.l1) setL1(defaults.l1);
-    if (defaults.l2) setL2(defaults.l2);
-    if (defaults.l3) setL3(defaults.l3);
+    // 分類只在「跟目前選的支出/收入一致」時才帶，不然收入表單會被帶成支出分類（或反過來）
+    if (defaults.l1 && (defaults.l1 === L1Category.INCOME) === (type === 'income')) {
+      setL1(defaults.l1);
+      if (defaults.l2) setL2(defaults.l2);
+      if (defaults.l3) setL3(defaults.l3);
+    }
   };
   const handleMerchantBlur = () => applyMerchantDefaults(merchant);
 
@@ -641,8 +668,19 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
     return result;
   }, [allTransactions]);
 
+  // 2026-12-13 Ivy反應：新增了「上海商銀」帳戶後，沒辦法記「上海商銀＋轉帳」——
+  // 點「轉帳」通道會依歷史自動跳回中國信託；手動把帳戶改成上海商銀，通道又被清空。
+  // 改成：通道跟帳戶各自獨立可改。歷史常用帳戶只在「使用者還沒自己選過帳戶」時幫忙帶，
+  // 一旦手動選了帳戶，之後換通道就不會再把帳戶換掉；換帳戶也不再清空通道。
+  // 編輯既有交易時帳戶本來就是使用者選好的，一開始就視為已選過。
+  const accountTouchedRef = useRef(!isNew);
+  const handleAccountChange = (value: string) => {
+    accountTouchedRef.current = true;
+    setAccountId(value);
+  };
   const handlePaymentChannelChange = (value: string) => {
     setPaymentChannel(value);
+    if (accountTouchedRef.current) return;
     const knownAccountId = channelToAccountId[value];
     if (knownAccountId && accounts.some(a => a.id === knownAccountId && !a.isArchived)) {
       setAccountId(knownAccountId);
@@ -681,7 +719,8 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
       if (i !== idx) return it;
       const cur = it.splitCategory || fallbackSplitCategory;
       const next = { ...cur, ...patch };
-      if (patch.l1 && patch.l1 !== cur.l1) next.l2 = l2OptionsFor(patch.l1)[0] || '';
+      // 換大類時次分類清空自己選，不預設第一個（收入第一個是薪資收入，很容易沒注意就存錯）
+      if (patch.l1 && patch.l1 !== cur.l1) { next.l2 = ''; next.l3 = ''; }
       return { ...it, splitCategory: next };
     }));
   };
@@ -698,6 +737,8 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
     if (!splitMode) return null;
     const named = items.map((it, i) => ({ it, i })).filter(x => x.it.name.trim());
     if (named.length < 2) return '分裝至少要有 2 個品項：到「喵喵購物清單」把每樣東西填成一個品項（含單價）。';
+    const noCategory = named.find(x => !itemCategory(x.it).l2);
+    if (noCategory) return `「${noCategory.it.name.trim()}」還沒選子分類。`;
     const noPrice = named.find(x => !(splitAlloc[x.i]?.gross > 0));
     if (noPrice) return `「${noPrice.it.name.trim()}」還沒填單價，分裝要知道每個品項多少錢。`;
     if (items.some((it, i) => !it.name.trim() && splitAlloc[i]?.gross > 0)) return '有品項填了金額但沒填名稱。';
@@ -709,7 +750,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
       return `品項合計 $${formatMoney(itemsGross)} 跟${showBreakdown ? '原始金額' : '實付金額'} $${formatMoney(target || 0)} 對不上（差 $${formatMoney(Math.abs(itemsGross - (target || 0)))}），請檢查品項有沒有漏填。`;
     }
     return null;
-  }, [splitMode, items, splitAlloc, effectiveDiscounts, namedItemNames, showBreakdown, grossAmount, amount]);
+  }, [splitMode, items, splitAlloc, effectiveDiscounts, namedItemNames, showBreakdown, grossAmount, amount, l1, l2, l3]);
   // 分裝預覽：同一個分類的品項會併成一筆，這裡先算給使用者看存檔後會變成幾筆、各多少
   const splitSummary = useMemo(() => {
     const groups: { key: string; cat: { l1: L1Category; l2: string; l3: string }; names: string[]; net: number }[] = [];
@@ -726,25 +767,33 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, splitAlloc, l1, l2, l3]);
 
-  // Logic to handle L2 selection with Income Auto-fill
+  // 收入類選了次分類時，商家名稱「還空著」才順便帶入次分類名稱（例如「獎金紅利」）。
+  // 2026-12-13 Ivy反應：已經填好的商家名稱被換掉——以前不管有沒有填都直接覆蓋。
   const handleL2Change = (newL2: string) => {
       setL2(newL2);
-      if (l1 === L1Category.INCOME) {
+      if (l1 === L1Category.INCOME && !merchant.trim()) {
           setMerchant(newL2);
       }
   };
 
+  // 切換支出/收入：只換分類大類，**不動**已經填好的商家、金額、品項、帳戶、備註。
+  // 2026-12-13 Ivy反應兩件事：①先填內容再按「收入」，商家名稱被換成「薪資收入」；
+  // ②預設就是薪資收入，沒注意就存錯（例如上海商銀那筆暫存款）。改成：次分類清空、
+  // 要自己選（存檔時會擋下來提醒），來回切換時記住各自上次選的分類，不會越切越亂。
+  const lastCategoryByType = useRef<Partial<Record<TransactionType, { l1: L1Category; l2: string; l3: string }>>>({});
   const handleTypeChange = (newType: TransactionType) => {
+    if (newType === type) return;
+    lastCategoryByType.current[type] = { l1, l2, l3 };
     setType(newType);
+    const remembered = lastCategoryByType.current[newType];
+    if (remembered) {
+      setL1(remembered.l1); setL2(remembered.l2); setL3(remembered.l3);
+      return;
+    }
     if (newType === 'income') {
-        const incomeL1 = L1Category.INCOME;
-        const defaultL2 = STANDARD_CATEGORIES[incomeL1][0];
-        setL1(incomeL1);
-        setL2(defaultL2);
-        setMerchant(defaultL2); // Auto-fill
+      setL1(L1Category.INCOME); setL2(''); setL3('');
     } else if (l1 === L1Category.INCOME) {
-        setL1(L1Category.VARIABLE); // Default back to variable if switching to expense
-        setL2(STANDARD_CATEGORIES[L1Category.VARIABLE][0]);
+      setL1(L1Category.VARIABLE); setL2(''); setL3('');
     }
   };
 
@@ -807,11 +856,17 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
     }
     // L3 is NOW Optional (Requirement 2)
     // if (!l3 || !l3.trim()) { newErrors.l3 = true; hasError = true; }
+    // 次分類必填：切換支出/收入後次分類會清空要自己選（不再默默預設成薪資收入），沒選就擋下來
+    // （分裝模式是每個品項各自選分類，由 splitError 檢查，這裡不擋）
+    if (!splitMode && (!l2 || !l2.trim())) { newErrors.l2 = true; hasError = true; }
 
     if (hasError) {
         setErrors(newErrors);
         setShowErrorToast(true);
-        
+        // 手機版分4步驟，跳回第一個有錯的欄位所在那一步，不然提示看得到、欄位卻被藏起來
+        if (isNew) setCurrentStep(newErrors.date || newErrors.merchant ? 1 : newErrors.amount ? 2 : 3);
+        if (newErrors.l2) setIsCategoryExpanded(true);
+
         // Auto Scroll to first error
         if (newErrors.date && dateRef.current) dateRef.current.focus();
         else if (newErrors.amount && amountRef.current) amountRef.current.focus();
@@ -949,7 +1004,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
         {showErrorToast && (
             <div className="absolute top-20 left-1/2 -translate-x-1/2 bg-rose-500 text-white px-6 py-3 rounded-full shadow-lg z-50 flex items-center gap-2 animate-in slide-in-from-top-4 fade-in duration-300 w-max max-w-[90%]">
                 <AlertCircle className="w-5 h-5 shrink-0" />
-                <span className="text-sm font-bold">請填寫：{Object.keys(errors).map(k => k === 'merchant' ? '商家名稱' : k === 'amount' ? '金額' : '日期').join('、')}</span>
+                <span className="text-sm font-bold">請填寫：{Object.keys(errors).map(k => k === 'merchant' ? '商家名稱' : k === 'amount' ? '金額' : k === 'l2' ? '分類' : '日期').join('、')}</span>
             </div>
         )}
 
@@ -1016,7 +1071,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                       {receiptResult.items.map((it, i) => (
                         <li key={i} className="flex justify-between gap-2">
                           <span className="truncate">{it.name} ×{it.quantity}</span>
-                          <span className="shrink-0 font-bold">${(it.unitPrice * it.quantity).toFixed(0)}</span>
+                          <span className="shrink-0 font-bold">${getItemAmount(it).toFixed(0)}</span>
                         </li>
                       ))}
                     </ul>
@@ -1028,7 +1083,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                   <div className="p-3 bg-white border border-amber-200 rounded-xl space-y-2">
                     <p className="text-[10px] font-bold text-amber-500 uppercase">合併版（一行帶過）</p>
                     <p className="text-xs text-slate-600">{receiptResult.mergedName || '（辨識不出合併描述）'}</p>
-                    <p className="text-xs font-bold text-amber-600">${receiptResult.items.reduce((sum, it) => sum + it.unitPrice * it.quantity, 0).toFixed(0)}</p>
+                    <p className="text-xs font-bold text-amber-600">${receiptResult.items.reduce((sum, it) => sum + getItemAmount(it), 0).toFixed(0)}</p>
                     {receiptResult.discounts.length > 0 && (
                       <p className="text-[10px] text-emerald-500">折扣：{receiptResult.discounts.map(d => `${d.label} -$${d.amount}`).join('、')}</p>
                     )}
@@ -1117,8 +1172,8 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
               </button>
             </div>
 
-            {/* 付款通道先填，帳戶自動帶出來（通道比帳戶更好記，同一張卡的通道大多只對應
-                同一個帳戶），使用者要改銀行帳戶再手動改。 */}
+            {/* 付款通道跟帳戶各自獨立：還沒手動選過帳戶時，選通道會依歷史帶出常用帳戶；
+                手動選過帳戶之後，換通道不會再動帳戶，換帳戶也不會清空通道。 */}
             {accounts.length > 0 && (
               <div className="flex gap-2">
                 <div className="flex-1 flex flex-col gap-1.5">
@@ -1151,7 +1206,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                   <Wallet className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-300 pointer-events-none" />
                   <select
                     value={accountId}
-                    onChange={e => { setAccountId(e.target.value); setPaymentChannel(''); }}
+                    onChange={e => handleAccountChange(e.target.value)}
                     className="w-full pl-9 pr-4 py-2.5 rounded-xl text-xs font-bold bg-white border border-slate-100 text-slate-600 outline-none focus:border-amber-300"
                   >
                     {accounts.filter(a => !a.isArchived).map(a => (
@@ -1413,7 +1468,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                             type="checkbox"
                             checked={selectedForBundle.has(idx)}
                             onChange={() => toggleBundleSelect(idx)}
-                            title="勾選跟其他品項打包成套餐"
+                            title="勾選後可以打包成套餐，或併成某個品項的加料"
                             className="w-4 h-4 shrink-0 accent-indigo-500"
                           />
                         )}
@@ -1422,7 +1477,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                           type="text"
                           value={it.name}
                           onChange={(e) => updateItemField(idx, 'name', e.target.value)}
-                          placeholder={isCombo ? '套餐名稱，例如：演唱會門票' : '例如：吉拿棒'}
+                          placeholder={isCombo ? '主品項或套餐名，例如：珍珠奶茶' : '例如：吉拿棒'}
                           className="flex-1 min-w-[100px] p-2 bg-transparent text-sm font-bold text-slate-700 outline-none"
                         />
                         <div className="flex items-center gap-2 shrink-0">
@@ -1430,46 +1485,12 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                           <button type="button" onClick={() => toggleItemExpanded(idx)} className={`text-[10px] font-bold px-2 py-1 rounded-lg whitespace-nowrap ${isExpanded ? 'bg-amber-100 text-amber-600' : 'text-slate-400 hover:bg-slate-100'}`}>
                             {isExpanded ? '收合單價' : '填單價'}
                           </button>
-                          <button type="button" onClick={() => toggleSubItemsExpanded(idx)} className={`text-[10px] font-bold px-2 py-1 rounded-lg whitespace-nowrap ${isSubItemsExpanded ? 'bg-indigo-100 text-indigo-600' : 'text-slate-400 hover:bg-slate-100'}`}>
-                            {isCombo ? `子品項(${it.subItems!.length})` : '＋子品項'}
+                          <button type="button" onClick={() => isCombo ? toggleSubItemsExpanded(idx) : addSubItemRow(idx)} className={`text-[10px] font-bold px-2 py-1 rounded-lg whitespace-nowrap ${isSubItemsExpanded ? 'bg-indigo-100 text-indigo-600' : 'text-slate-400 hover:bg-slate-100'}`}>
+                            {isCombo ? `加料/內含(${it.subItems!.length})` : '＋加料/內含'}
                           </button>
                           <button type="button" onClick={() => removeItemRow(idx)} className="p-1 text-slate-300 hover:text-rose-400 transition shrink-0"><Trash2 className="w-4 h-4" /></button>
                         </div>
                       </div>
-                      {isSubItemsExpanded && (
-                        <div className="pt-2 border-t border-indigo-100 animate-in slide-in-from-top-1 space-y-2 bg-indigo-50/30 -mx-3 -mb-2 px-3 pb-3 rounded-b-xl">
-                          <p className="text-[10px] text-indigo-400">套餐/組合底下的內含項目，單價留空代表「不單獨標價，只是列出來說明內含什麼」。</p>
-                          {(it.subItems || []).map((sub, sIdx) => (
-                            <div key={sIdx} className="flex flex-wrap items-center gap-2 p-2 bg-white border border-indigo-100 rounded-lg">
-                              <input
-                                type="text"
-                                value={sub.name}
-                                onChange={(e) => updateSubItemField(idx, sIdx, 'name', e.target.value)}
-                                placeholder="例如：主餐"
-                                className="flex-1 min-w-[80px] p-1.5 bg-transparent text-sm font-bold text-slate-700 outline-none"
-                              />
-                              <div className="w-24 shrink-0">
-                                <CalcInput
-                                  value={sub.unitPrice}
-                                  onCommit={n => updateSubItemField(idx, sIdx, 'unitPrice', String(n))}
-                                  placeholder="不標價"
-                                  className="w-full p-1.5 bg-[#FFFBF5] border border-slate-200 rounded-lg text-xs font-bold outline-none focus:border-indigo-300"
-                                />
-                              </div>
-                              <div className="w-14 shrink-0">
-                                <CalcInput value={sub.quantity} onCommit={n => updateSubItemField(idx, sIdx, 'quantity', String(n))} placeholder="1" className="w-full p-1.5 bg-[#FFFBF5] border border-slate-200 rounded-lg text-xs font-bold outline-none focus:border-indigo-300" />
-                              </div>
-                              <button type="button" onClick={() => removeSubItemRow(idx, sIdx)} className="p-1 text-slate-300 hover:text-rose-400 transition shrink-0"><Trash2 className="w-3.5 h-3.5" /></button>
-                            </div>
-                          ))}
-                          <div className="flex items-center gap-3">
-                            <button type="button" onClick={() => addSubItemRow(idx)} className="text-xs font-bold text-indigo-400 hover:text-indigo-500 flex items-center gap-1"><Plus className="w-3.5 h-3.5" /> 新增子品項</button>
-                            {isCombo && (
-                              <button type="button" onClick={() => ungroupItem(idx)} className="text-xs font-bold text-slate-400 hover:text-rose-400 flex items-center gap-1"><Ungroup className="w-3.5 h-3.5" /> 解散套餐（攤平回獨立品項）</button>
-                            )}
-                          </div>
-                        </div>
-                      )}
                       {isExpanded && (
                         <div className="pt-2 border-t border-slate-100 animate-in slide-in-from-top-1 space-y-2">
                           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -1478,13 +1499,13 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                               <CalcInput
                                 value={it.unitPrice}
                                 onCommit={n => updateItemField(idx, 'unitPrice', String(n))}
-                                placeholder={isCombo ? '留空=子品項加總' : undefined}
+                                placeholder={isCombo ? '不含加料；套餐留空' : undefined}
                                 readOnly={fxAllocEnabled && (fxAllocAmounts[idx] ?? '').trim() !== ''}
                                 className={`w-full p-2 border rounded-lg text-sm font-bold outline-none ${fxAllocEnabled && (fxAllocAmounts[idx] ?? '').trim() !== '' ? 'bg-slate-50 text-slate-400 border-slate-200' : 'bg-[#FFFBF5] border-slate-200 focus:border-amber-300'}`}
                               />
                             </div>
                             <div className="min-w-0">
-                              <label className="text-[9px] font-bold text-slate-400 uppercase block mb-1">{isCombo ? '份數（子品項×份數）' : '數量'}</label>
+                              <label className="text-[9px] font-bold text-slate-400 uppercase block mb-1">{isCombo ? '數量（連加料一起×）' : '數量'}</label>
                               <CalcInput value={it.quantity} onCommit={n => updateItemField(idx, 'quantity', String(n))} placeholder="1" className="w-full p-2 bg-[#FFFBF5] border border-slate-200 rounded-lg text-sm font-bold outline-none focus:border-amber-300" />
                             </div>
                             <div className="min-w-0 col-span-2 sm:col-span-1">
@@ -1535,6 +1556,43 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                           )}
                         </div>
                       )}
+                      {isSubItemsExpanded && (
+                        <div className="pt-2 border-t border-indigo-100 animate-in slide-in-from-top-1 space-y-2 bg-indigo-50/30 -mx-3 -mb-2 px-3 pb-3 rounded-b-xl">
+                          <p className="text-[10px] text-indigo-400 leading-relaxed">
+                            有標價的會<b>加進</b>這個品項（珍珠奶茶 $50＋珍珠 $10＝$60）；不標價的只是說明（去冰、套餐附的飲料）。
+                            套餐沒有單一主品項時，上面名稱填套餐名、單價留空，金額就是這裡的加總。
+                          </p>
+                          {(it.subItems || []).map((sub, sIdx) => (
+                            <div key={sIdx} className="flex flex-wrap items-center gap-2 p-2 bg-white border border-indigo-100 rounded-lg">
+                              <input
+                                type="text"
+                                value={sub.name}
+                                onChange={(e) => updateSubItemField(idx, sIdx, 'name', e.target.value)}
+                                placeholder="例如：珍珠、去冰、主餐"
+                                className="flex-1 min-w-[80px] p-1.5 bg-transparent text-sm font-bold text-slate-700 outline-none"
+                              />
+                              <div className="w-24 shrink-0">
+                                <CalcInput
+                                  value={sub.unitPrice}
+                                  onCommit={n => updateSubItemField(idx, sIdx, 'unitPrice', String(n))}
+                                  placeholder="不加價"
+                                  className="w-full p-1.5 bg-[#FFFBF5] border border-slate-200 rounded-lg text-xs font-bold outline-none focus:border-indigo-300"
+                                />
+                              </div>
+                              <div className="w-14 shrink-0">
+                                <CalcInput value={sub.quantity} onCommit={n => updateSubItemField(idx, sIdx, 'quantity', String(n))} placeholder="1" className="w-full p-1.5 bg-[#FFFBF5] border border-slate-200 rounded-lg text-xs font-bold outline-none focus:border-indigo-300" />
+                              </div>
+                              <button type="button" onClick={() => removeSubItemRow(idx, sIdx)} className="p-1 text-slate-300 hover:text-rose-400 transition shrink-0"><Trash2 className="w-3.5 h-3.5" /></button>
+                            </div>
+                          ))}
+                          <div className="flex items-center gap-3">
+                            <button type="button" onClick={() => addSubItemRow(idx)} className="text-xs font-bold text-indigo-400 hover:text-indigo-500 flex items-center gap-1"><Plus className="w-3.5 h-3.5" /> 新增加料/內含</button>
+                            {isCombo && (
+                              <button type="button" onClick={() => ungroupItem(idx)} className="text-xs font-bold text-slate-400 hover:text-rose-400 flex items-center gap-1"><Ungroup className="w-3.5 h-3.5" /> 拆成獨立品項</button>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1550,6 +1608,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                       className="flex-1 min-w-[120px] p-2 bg-white border border-indigo-200 rounded-lg text-sm font-bold outline-none focus:border-indigo-300"
                     />
                     <button type="button" onClick={confirmBundle} className="px-3 py-2 bg-indigo-500 hover:bg-indigo-600 text-white rounded-lg text-xs font-bold transition shrink-0">打包成套餐</button>
+                    <button type="button" onClick={confirmMergeAsAddOns} title="第一個勾的當主品項，其他變成它的加料，不用取套餐名" className="px-3 py-2 bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-600 rounded-lg text-xs font-bold transition shrink-0">第一項當主品項、其他當加料</button>
                     <button type="button" onClick={cancelBundle} className="px-3 py-2 text-slate-400 hover:text-slate-500 text-xs font-bold transition shrink-0">取消</button>
                   </div>
                 )}
@@ -1715,6 +1774,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                             onChange={e => setItemCategory(idx, { l2: e.target.value })}
                             className="w-full text-xs border border-purple-200 rounded-xl py-2 px-2 font-bold outline-none bg-white text-slate-600"
                           >
+                            {!cat.l2 && <option value="" disabled>選擇子分類</option>}
                             {Array.from(new Set([...l2OptionsFor(cat.l1), cat.l2].filter(Boolean))).map(opt => <option key={opt} value={opt}>{opt}</option>)}
                           </select>
                         </div>
@@ -1800,13 +1860,15 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                               <button
                                   key={cat}
                                   onClick={() => {
+                                      if (cat === l1) return;
+                                      // 換大類：次分類清空讓使用者自己選（不預設第一個，收入的第一個就是
+                                      // 薪資收入，很容易沒注意就存錯），也不再覆蓋已經填好的商家名稱。
                                       setL1(cat);
-                                      // Reset L2 to default of new L1 to avoid invalid state
-                                      const defaultL2 = STANDARD_CATEGORIES[cat]?.[0] || '';
-                                      setL2(defaultL2);
-                                      if (cat === L1Category.INCOME) {
-                                          setMerchant(defaultL2);
-                                      }
+                                      setL2('');
+                                      setL3('');
+                                      // 大類跟支出/收入要一致：選「收入帳戶」就是收入，從收入換到其他大類就是支出
+                                      if (cat === L1Category.INCOME && type !== 'income') setType('income');
+                                      else if (cat !== L1Category.INCOME && type === 'income') setType('expense');
                                   }}
                                   className={`px-4 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
                                       l1 === cat
@@ -1821,7 +1883,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
 
                       {/* L2 Options Grid */}
                       <div>
-                          <p className="text-[10px] font-bold text-slate-300 mb-2 ml-1">選擇子分類</p>
+                          <p className={`text-[10px] font-bold mb-2 ml-1 ${errors.l2 && !l2 ? 'text-rose-500' : 'text-slate-300'}`}>{errors.l2 && !l2 ? '選擇子分類（還沒選）' : '選擇子分類'}</p>
                           <div className="flex flex-wrap gap-2">
                               {currentL2Options.map(option => (
                                   <button

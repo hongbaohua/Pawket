@@ -97,10 +97,16 @@ export const buildSettlementTransaction = (params: {
 // （純粹列出內含什麼、不單獨計價）不列入加總，避免重複灌水或算出不該有的金額。
 // 2026-10-05：套餐本身的數量＝「印了/買了幾份」，子品項加總是「一份」的價格，要再乘上
 // 套餐數量（Ivy記樺舍印刷「TOTOMOLO護照」印10份，原本數量填了卻被忽略、只算1份）。
+// 2026-12-13 改成「主品項單價＋加料/內含項目加總，再×數量」一條公式通吃：
+// - 飲料加料：珍珠奶茶$50 ＋ 珍珠$10 → $60（舊版只要主品項有單價就整個忽略子項目，
+//   Ivy 想記加料時只能假裝成「套餐」、硬編一個套餐名，主飲料再塞進子項目，很難填）
+// - 套餐：主品項單價留空、內含項目各自標價 → 加總；套餐價寫在主品項、內含項目不標價
+//   （只說明內含什麼）→ 就是主品項單價。兩種舊寫法在新公式下結果不變。
+// 舊資料裡「主品項單價＝子項目加總」這種重複標價的寫法已由 fix_045 統一改掉。
 export const getItemAmount = (item: TransactionItem): number => {
-  if (item.unitPrice != null) return item.unitPrice * (item.quantity || 1);
-  if (item.subItems?.length) return item.subItems.reduce((sum, sub) => sum + getItemAmount(sub), 0) * (item.quantity || 1);
-  return 0;
+  const subTotal = (item.subItems || []).reduce((sum, sub) => sum + getItemAmount(sub), 0);
+  if (item.unitPrice == null && !item.subItems?.length) return 0;
+  return ((item.unitPrice ?? 0) + subTotal) * (item.quantity || 1);
 };
 
 /**
