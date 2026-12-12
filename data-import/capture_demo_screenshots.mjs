@@ -75,6 +75,8 @@ async function click(page, text, opts = {}) {
 
 // 點某一列交易的操作按鈕（0=分裝盤 1=編輯 2=複製 3=刪除）
 async function rowAction(page, merchant, btnIndex) {
+  // 2026-12-13：明細本搜尋框（10/19 重做）打字後會跳出建議下拉，會蓋住列表、也會被誤認成那一列，先關掉
+  await page.keyboard.press('Escape'); await page.evaluate(() => document.activeElement && document.activeElement.blur()); await sleep(400);
   const ok = await page.evaluate((t, i) => {
     // 先找「第一行剛好就是這個商家名」的格子（列上的備註也可能提到同一個名字，
     // 例如「小美還款／燒肉眾分帳結清」，只用 includes 會開到錯的那一列）
@@ -304,17 +306,17 @@ const shots = {
   },
   async 明細本列特寫(page) {
     await home(page, 'transactions');
-    await type(page, '快速查找', '兩廳院');
+    await type(page, '搜尋商家', '兩廳院');
     await shotEl(page, '21_明細本_一列裡有什麼', '日期', { minWidth: 700, pad: 12 });
   },
   async 明細本分類篩選(page) {
     await home(page, 'transactions');
-    await click(page, '分類篩選');
+    await click(page, '所有分類', { exact: true });
     await shot(page, '22_明細本_分類階層篩選', { maxH: 1800 });
   },
   async 明細本搜尋(page) {
     await home(page, 'transactions');
-    await type(page, '快速查找', '喵星人');
+    await type(page, '搜尋商家', '喵星人');
     await shot(page, '23_明細本_快速查找', { maxH: 1400 });
   },
   async 垃圾桶(page) {
@@ -331,7 +333,7 @@ const shots = {
   },
   async 金額拆分(page) {
     await home(page, 'transactions');
-    await type(page, '快速查找', '蝦皮');
+    await type(page, '搜尋商家', '蝦皮');
     await rowAction(page, '蝦皮購物', 1);
     await click(page, '折扣明細');
     await sleep(600);
@@ -339,19 +341,19 @@ const shots = {
   },
   async 購物清單品項(page) {
     await home(page, 'transactions');
-    await type(page, '快速查找', '兩廳院');
+    await type(page, '搜尋商家', '兩廳院');
     await rowAction(page, '兩廳院售票', 1);
     await shotEl(page, '32_編輯交易_喵喵購物清單與套餐子品項', '喵喵購物清單', { minWidth: 420, pad: 20 });
   },
   async 特殊性質(page) {
     await home(page, 'transactions');
-    await type(page, '快速查找', '日本零食');
+    await type(page, '搜尋商家', '日本零食');
     await rowAction(page, '日本零食代購', 1);
     await shotEl(page, '33_編輯交易_特殊性質與快速結清', '特殊性質', { minWidth: 420, pad: 20 });
   },
   async 分類歸屬(page) {
     await home(page, 'transactions');
-    await type(page, '快速查找', '喵星人');
+    await type(page, '搜尋商家', '喵星人');
     await rowAction(page, '喵星人寵物店', 1);
     await shotEl(page, '34_編輯交易_分類歸屬', '分類歸屬', { minWidth: 420, pad: 20 });
   },
@@ -363,7 +365,7 @@ const shots = {
   },
   async 分裝盤(page) {
     await home(page, 'transactions');
-    await type(page, '快速查找', '週末食材');
+    await type(page, '搜尋商家', '週末食材');
     await rowAction(page, '週末食材', 0);
     await shot(page, '37_貓咪零食分裝盤', { maxH: 2000 });
   },
@@ -371,7 +373,7 @@ const shots = {
   // ── 04 分帳 ──
   async 這碗跟誰分(page) {
     await home(page, 'transactions');
-    await type(page, '快速查找', '燒肉眾');
+    await type(page, '搜尋商家', '燒肉眾');
     await rowAction(page, '燒肉眾', 1);
     await click(page, '編輯這碗跟誰分');
     await shot(page, '40_這碗跟誰分', { maxH: 2000 });
