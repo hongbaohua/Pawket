@@ -77,7 +77,9 @@ export const buildSettlementTransaction = (params: {
     amount: params.amount,
     type: isIncome ? 'income' : 'expense',
     accountId: params.accountId || undefined,
-    paymentChannel: params.settleMethod,
+    // 付款通道名稱跟 Ivy 手記的一致（2026-12-13）：結清方式選「轉帳」時，收錢記「轉入」、
+    // 付錢記「轉出」，不再產生方向不明的「轉帳」通道。
+    paymentChannel: params.settleMethod === '轉帳' ? (isIncome ? '轉入' : '轉出') : params.settleMethod,
     category: { l1, l2, l3: SETTLEMENT_L3 },
     // 掛上特殊性質標記，畫面上一眼就看得出「這筆是還錢/收錢，不是消費」，
     // 消費分析也會跟著 isOwnMoney 一起排除（見上面的說明）。
