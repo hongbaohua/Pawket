@@ -31,6 +31,10 @@ export interface ReconcileResult {
   droppedOverlapCount: number;           // 這次上傳的檔案彼此重疊、只算一次的列數
 }
 
+// 「不用記」的銀行列（例如店員開錯、刷了又退）：跟對過的存在同一張表，transactionId 放這個
+// 不會對應到任何記帳的固定值。
+export const IGNORED_TRANSACTION_ID = '00000000-0000-0000-0000-000000000000';
+
 export const toReconciledRow = (row: BankStatementRow, accountId: string, transactionId: string): ReconciledBankRow => ({
   id: row.id, accountId, transactionId,
   date: row.date, amount: row.amount, flowType: row.flowType,
@@ -152,8 +156,8 @@ export const reconcile = (
 
   // 記憶指到的那筆記帳如果被刪掉、或改到別的帳戶，這條記憶就不算數，銀行那列要重新比對
   const memory = reconciledRows
-    .filter(r => r.accountId === account.id && representativeId.has(r.transactionId))
-    .map(r => ({ ...r, transactionId: representativeId.get(r.transactionId)! }));
+    .filter(r => r.accountId === account.id && (r.transactionId === IGNORED_TRANSACTION_ID || representativeId.has(r.transactionId)))
+    .map(r => ({ ...r, transactionId: representativeId.get(r.transactionId) || r.transactionId }));
   const usedMemoryIds = new Set<string>();
   // 已經有銀行資料認領的記帳，不能再被另一列認領
   const usedIds = new Set<string>(memory.map(r => r.transactionId));
@@ -179,7 +183,8 @@ export const reconcile = (
   // 歷史明細印入帳日，之前對過的月結單記的是消費日，所以同一筆差幾天是正常的。明細一筆不漏，
   // 可以照先後順序一對一認回來；記憶裡的先後順序用最早的優先，跟銀行入帳順序一致。
   const recognizeLedger = (minGap: number, sameDescription: (a?: string, b?: string) => boolean) => {
-    const oldestFirst = [...memory].sort((a, b) => a.date.localeCompare(b.date));
+    // 「不用記」的只認日期和描述都符合的同一列，不用寬鬆條件，免得蓋掉另一筆真的漏記的
+    const oldestFirst = memory.filter(r => r.transactionId !== IGNORED_TRANSACTION_ID).sort((a, b) => a.date.localeCompare(b.date));
     bankRowMatches.forEach((m, idx) => {
       if (m.status !== 'missing_manual' || !m.bankRow.fromLedger) return;
       const hit = oldestFirst.find(r => {

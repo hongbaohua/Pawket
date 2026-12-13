@@ -13,7 +13,7 @@ import { Account, Transaction, BankStatementRow, ReconciledBankRow, MerchantAlia
 import { extractPdfText, renderPdfPages, looksLikeScannedPdf, looksLikeUndecodableCjkText, PdfPasswordRequiredError } from '../services/pdfTextExtractor';
 import { analyzeBankStatementRows, analyzeBankStatementRowsFromImages } from '../services/geminiService';
 import { isCtbcHistory, parseCtbcHistory } from '../services/ctbcHistoryParser';
-import { reconcile, isCardOnlyStatement, toReconciledRow, groupSplitTransactions, BankRowMatch, ReconcileResult } from '../services/reconciliationService';
+import { reconcile, isCardOnlyStatement, toReconciledRow, IGNORED_TRANSACTION_ID, groupSplitTransactions, BankRowMatch, ReconcileResult } from '../services/reconciliationService';
 import { guessAccountId, getPasswordRule } from '../services/accountGuessService';
 import { findMerchantAliasCandidates, applyHistoricalCategory } from '../services/logicService';
 import { RECONCILE_MAX_ESTIMATED_ROWS } from '../config/financialRules';
@@ -55,6 +55,7 @@ interface ReconcileViewProps {
   passwordRules: Record<string, StatementPasswordRule>;
   onSavePasswordRule: (accountId: string, rule: StatementPasswordRule) => void;
   onRememberRows: (rows: ReconciledBankRow[]) => void;
+  onForgetRow: (id: string) => void;
   onRefreshData: () => Promise<{ transactions: Transaction[]; reconciledRows: ReconciledBankRow[] }>;
   onAddFromBankRow: (prefilled: Transaction, row: BankStatementRow, accountId: string) => void;
   onEditTransaction: (tx: Transaction) => void;
@@ -83,7 +84,7 @@ interface AccountOutcome {
 type PasswordKind = 'id' | 'other';
 
 const ReconcileView: React.FC<ReconcileViewProps> = ({
-  accounts, transactions, merchantAliases, reconciledRows, memoryError, passwordRules, onSavePasswordRule, onRememberRows, onRefreshData,
+  accounts, transactions, merchantAliases, reconciledRows, memoryError, passwordRules, onSavePasswordRule, onRememberRows, onForgetRow, onRefreshData,
   onAddFromBankRow, onEditTransaction, onApplyReconcileStatuses, onOpenAccountsModal
 }) => {
   const activeAccounts = accounts.filter(a => !a.isArchived);
@@ -385,6 +386,8 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
   // 比對完之後才處理掉的列（「新增這筆」已存檔、或確認是同一筆），直接從待處理清單消失
   const rememberedIds = useMemo(() => new Set(reconciledRows.map(r => r.id)), [reconciledRows]);
 
+  const ignoredIds = useMemo(() => new Set(reconciledRows.filter(r => r.transactionId === IGNORED_TRANSACTION_ID).map(r => r.id)), [reconciledRows]);
+
   const renderOutcome = ({ accountId, result, error: accountError }: AccountOutcome) => {
     const accountName = accountById.get(accountId)?.name;
     if (!result) {
@@ -401,7 +404,8 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
 
     const isSettled = (m: BankRowMatch) => m.status === 'matched' || rememberedIds.has(m.bankRow.id);
     const alreadyCount = result.bankRowMatches.filter(m => m.status === 'already').length;
-    const matchedCount = result.bankRowMatches.filter(m => m.status !== 'already' && isSettled(m)).length;
+    const matchedCount = result.bankRowMatches.filter(m => m.status !== 'already' && isSettled(m) && !ignoredIds.has(m.bankRow.id)).length;
+    const ignoredRows = result.bankRowMatches.filter(m => ignoredIds.has(m.bankRow.id));
     const missingRows = result.bankRowMatches.filter(m => m.status === 'missing_manual' && !isSettled(m));
     const duplicateRows = result.bankRowMatches.filter(m => m.status === 'maybe_duplicate' && !isSettled(m));
     const pendingCount = result.manualUpdates.filter(u => u.status === 'pending_settlement').length;
@@ -448,6 +452,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
               {result.bankRowMatches.map(m => {
                 const settled = isSettled(m);
                 const already = m.status === 'already';
+                const ignored = ignoredIds.has(m.bankRow.id) || (already && m.matchedTransactionId === IGNORED_TRANSACTION_ID);
                 const tx = m.matchedTransactionId ? txById.get(m.matchedTransactionId) : undefined;
                 const tone = already ? 'bg-slate-50 border-slate-100' : settled ? 'bg-emerald-50/50 border-emerald-100' : 'bg-rose-50/50 border-rose-100';
                 return (
@@ -457,7 +462,8 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
                       <p className="text-slate-400 truncate">{describeRow(m.bankRow)}</p>
                     </div>
                     <div className="text-right shrink-0">
-                      {already ? <p className="font-bold text-slate-500">之前就對過</p>
+                      {ignored ? <p className="font-bold text-slate-400">不用記</p>
+                        : already ? <p className="font-bold text-slate-500">之前就對過</p>
                         : settled ? <p className="font-bold text-emerald-600">✓ 已對到</p>
                         : <p className="font-bold text-rose-500">{m.status === 'maybe_duplicate' ? '可能重複（見下方）' : '沒對到（見下方）'}</p>}
                       {(already || m.status === 'matched') && tx && <p className="text-slate-400">{tx.date}・{tx.merchant || '（沒有商家名稱）'}</p>}
@@ -497,18 +503,33 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
         {missingRows.length > 0 && (
           <div>
             <h4 className="font-extrabold text-rose-500 mb-1 flex items-center gap-1"><AlertTriangle className="w-4 h-4" />官方有紀錄，你可能忘了記（{missingRows.length}）</h4>
-            <p className="text-xs text-slate-400 mb-2">每一筆點「新增這筆」直接開新增交易表單，資料先幫你帶好</p>
+            <p className="text-xs text-slate-400 mb-2">每一筆點「新增這筆」直接開新增交易表單，資料先幫你帶好。刷了又退、店員開錯這種，點「不用記」，以後不會再列出來</p>
             <div className="space-y-2">
               {missingRows.map(({ bankRow: row }) => (
-                <div key={row.id} className="p-3 bg-white border border-rose-100 rounded-2xl flex items-center justify-between gap-3">
+                <div key={row.id} className="p-3 bg-white border border-rose-100 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="min-w-0">
                     <p className="font-bold text-slate-700">{row.date} · {signedAmount(row)}</p>
                     <p className="text-xs text-slate-400 truncate">{describeRow(row)}</p>
                   </div>
-                  <button onClick={() => handleAddMissingManual(row, accountId)} className="px-4 py-2 bg-rose-400 text-white rounded-xl font-bold text-sm hover:bg-rose-500 transition shrink-0 flex items-center gap-1"><Plus className="w-4 h-4" />新增這筆</button>
+                  <div className="flex gap-2 shrink-0">
+                    <button onClick={() => handleAddMissingManual(row, accountId)} className="px-4 py-2 bg-rose-400 text-white rounded-xl font-bold text-sm hover:bg-rose-500 transition flex items-center gap-1"><Plus className="w-4 h-4" />新增這筆</button>
+                    <button onClick={() => onRememberRows([toReconciledRow(row, accountId, IGNORED_TRANSACTION_ID)])} className="px-4 py-2 border border-slate-200 text-slate-500 rounded-xl font-bold text-sm hover:bg-slate-50 transition">不用記</button>
+                  </div>
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {ignoredRows.length > 0 && (
+          <div className="p-3 bg-slate-50 rounded-2xl space-y-1.5">
+            <p className="text-xs font-bold text-slate-400">已標成不用記（{ignoredRows.length}）</p>
+            {ignoredRows.map(({ bankRow: row }) => (
+              <div key={row.id} className="flex items-center justify-between gap-3 text-xs">
+                <p className="text-slate-500 truncate">{row.date} · {signedAmount(row)} · {describeRow(row)}</p>
+                <button onClick={() => onForgetRow(row.id)} className="font-bold text-sky-500 hover:text-sky-600 shrink-0 p-1">復原</button>
+              </div>
+            ))}
           </div>
         )}
 

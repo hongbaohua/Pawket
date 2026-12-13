@@ -30,7 +30,7 @@ import {
   deleteAllTransactions, fetchWishlistItems, upsertWishlistItems, deleteWishlistItem as dbDeleteWishlistItem,
   fetchDeletedTransactions, restoreTransaction, permanentlyDeleteTransaction,
   fetchMerchantAliases, upsertMerchantAlias, setReconcileStatus as dbSetReconcileStatus,
-  fetchReconciledBankRows, upsertReconciledBankRows,
+  fetchReconciledBankRows, upsertReconciledBankRows, deleteReconciledBankRow,
   fetchSharedExpenses, upsertSharedExpense,
   fetchActivityLog, insertActivityLog, markActivityLogRestored,
   fetchAiReports, insertAiReport
@@ -712,6 +712,13 @@ const App: React.FC = () => {
     }
   };
 
+  // 對帳模組用：取消「不用記」
+  const handleForgetReconciledRow = (id: string) => {
+    setReconciledRows(prev => prev.filter(r => r.id !== id));
+    deleteReconciledBankRow(id)
+      .catch(err => { console.error('取消不用記失敗', err); setReconcileMemoryError(true); });
+  };
+
   // 對帳模組用：比對前重新讀一次記帳。App平常只在打開頁面時讀一次，在手機或另一個分頁
   // 改過的內容這裡不會知道，拿舊資料比對就會把已經改好的又列成「沒出現」。
   const handleRefreshForReconcile = async () => {
@@ -1221,6 +1228,7 @@ const App: React.FC = () => {
             passwordRules={statementPasswordRules}
             onSavePasswordRule={handleSaveStatementPasswordRule}
             onRememberRows={handleRememberReconciledRows}
+            onForgetRow={handleForgetReconciledRow}
             onRefreshData={handleRefreshForReconcile}
             onAddFromBankRow={handleAddFromBankRow}
             onEditTransaction={(t: Transaction) => openEditor(t)}

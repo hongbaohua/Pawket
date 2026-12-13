@@ -299,6 +299,11 @@ export const fetchReconciledBankRows = async (): Promise<ReconciledBankRow[]> =>
   }));
 };
 
+export const deleteReconciledBankRow = async (id: string): Promise<void> => {
+  const { error } = await supabase.from('reconciled_bank_rows').delete().eq('id', id);
+  if (error) throw error;
+};
+
 export const upsertReconciledBankRows = async (userId: string, rows: ReconciledBankRow[]): Promise<void> => {
   const { error } = await supabase.from('reconciled_bank_rows').upsert(rows.map(r => ({
     id: r.id,
