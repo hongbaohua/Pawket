@@ -2,17 +2,39 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { BankStatementRow, AiReportContent } from "../types";
 import { v4 as uuidv4 } from 'uuid';
-import { GEMINI_MODEL, OCR_MAX_RETRIES } from '../config/aiSettings';
+import { GEMINI_MODEL, OCR_MAX_RETRIES, AI_RATE_LIMIT_MAX_WAITS, AI_RATE_LIMIT_DEFAULT_WAIT_SECONDS } from '../config/aiSettings';
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+// 碰到每分鐘次數限制、開始等待時通知畫面（秒數）
+export type OnRateLimitWait = (seconds: number) => void;
+
+// Gemini的錯誤訊息是一整包JSON，直接顯示出來看不懂（2026-12-13 Ivy實際遇到），這裡換成白話。
+// retryAfterSeconds有值＝等一下就能繼續；沒有值＝等了也沒用（例如今天的額度用完）。
+const explainGeminiError = (error: any): { message: string; retryAfterSeconds?: number; giveUp?: boolean } => {
+  const raw = String(error?.message || '');
+  const status = error?.status ?? Number(raw.match(/"code":\s*(\d+)/)?.[1]);
+  if (status === 429) {
+    if (/PerDay/i.test(raw)) return { message: 'Google AI 今天的免費次數用完了，請明天再試', giveUp: true };
+    const delay = raw.match(/"retryDelay":\s*"([\d.]+)s"/)?.[1] ?? raw.match(/retry in ([\d.]+)s/i)?.[1];
+    return {
+      message: 'Google AI 每分鐘的使用次數到上限了，請等 1 分鐘再重試',
+      retryAfterSeconds: (delay ? Math.ceil(Number(delay)) : AI_RATE_LIMIT_DEFAULT_WAIT_SECONDS) + 1,
+    };
+  }
+  if (status === 500 || status === 503) return { message: 'Google AI 現在太忙，請稍後重試' };
+  return { message: 'AI 沒有成功讀取，可能是網路問題，請稍後重試' };
+};
 
 // 共用的重試迴圈：呼叫Gemini、解析回應、失敗時指數退避重試。schema/systemInstruction/mapper
 // 參數化後，銀行對帳單辨識(多筆交易)跟收據品項辨識(單筆交易內的品項)可以共用同一套
 // 重試/錯誤處理邏輯，不用各寫一份。
-const runExtraction = async <T>(parts: any[], schema: any, systemInstruction: string, mapper: (text: string) => T): Promise<T> => {
+const runExtraction = async <T>(parts: any[], schema: any, systemInstruction: string, mapper: (text: string) => T, onRateLimitWait?: OnRateLimitWait): Promise<T> => {
   const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
   const MAX_RETRIES = OCR_MAX_RETRIES;
   let lastError: any;
+
+  let rateLimitWaits = 0;
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
@@ -32,7 +54,21 @@ const runExtraction = async <T>(parts: any[], schema: any, systemInstruction: st
 
     } catch (error) {
       console.warn(`Attempt ${attempt + 1} failed:`, error);
-      lastError = error;
+      const explained = explainGeminiError(error);
+      lastError = new Error(explained.message);
+      if (explained.giveUp) break;
+      if (explained.retryAfterSeconds) {
+        // 限制還沒解除前重試只會白白再撞一次，所以等足秒數；沒有給回呼的功能（收據、戰情報告）直接報錯，
+        // 不然使用者會以為畫面當掉
+        if (onRateLimitWait && rateLimitWaits < AI_RATE_LIMIT_MAX_WAITS) {
+          rateLimitWaits += 1;
+          attempt -= 1;
+          onRateLimitWait(explained.retryAfterSeconds);
+          await wait(explained.retryAfterSeconds * 1000);
+          continue;
+        }
+        break;
+      }
       if (attempt < MAX_RETRIES - 1) {
         // Exponential backoff: 1s, 2s, 4s
         await wait(1000 * Math.pow(2, attempt));
@@ -244,17 +280,17 @@ const mapResponseToBankStatementRows = (responseText: string): BankStatementRow[
   }));
 };
 
-export const analyzeBankStatementRows = async (extractedText: string): Promise<BankStatementRow[]> => {
+export const analyzeBankStatementRows = async (extractedText: string, onRateLimitWait?: OnRateLimitWait): Promise<BankStatementRow[]> => {
   return runExtraction([
     { text: "The following is text extracted directly from a bank statement PDF (not an image). Extract every row for reconciliation purposes — do not guess a category.\n\n--- PDF TEXT START ---\n" + extractedText + "\n--- PDF TEXT END ---" }
-  ], BANK_ROW_RESPONSE_SCHEMA, BANK_ROW_SYSTEM_INSTRUCTION, mapResponseToBankStatementRows);
+  ], BANK_ROW_RESPONSE_SCHEMA, BANK_ROW_SYSTEM_INSTRUCTION, mapResponseToBankStatementRows, onRateLimitWait);
 };
 
 // 對帳模組用：紙本對帳單拍照、或掃描成沒有文字層的PDF，都沒辦法走上面文字抽取那條路，
 // 改用Gemini的多模態視覺能力直接讀檔案本身(圖片或PDF都可以直接當inlineData送出，
 // 跟舊版整頁圖片OCR的做法一樣)，但用同一套「不猜分類」的schema，維持對帳「只比對、
 // 不亂猜」的一貫設計，不會退化成猜分類就整批新增的舊行為。
-export const analyzeBankStatementRowsFromFile = async (dataUrl: string): Promise<BankStatementRow[]> => {
+export const analyzeBankStatementRowsFromFile = async (dataUrl: string, onRateLimitWait?: OnRateLimitWait): Promise<BankStatementRow[]> => {
   const mimeMatch = dataUrl.match(/^data:(.*?);base64,/);
   const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
   const cleanBase64 = dataUrl.replace(/^data:.*?;base64,/, '');
@@ -262,7 +298,7 @@ export const analyzeBankStatementRowsFromFile = async (dataUrl: string): Promise
   return runExtraction([
     { inlineData: { mimeType, data: cleanBase64 } },
     { text: "Extract every row from this bank/postal statement (photo or scanned document) for reconciliation purposes — do not guess a category." }
-  ], BANK_ROW_RESPONSE_SCHEMA, BANK_ROW_SYSTEM_INSTRUCTION, mapResponseToBankStatementRows);
+  ], BANK_ROW_RESPONSE_SCHEMA, BANK_ROW_SYSTEM_INSTRUCTION, mapResponseToBankStatementRows, onRateLimitWait);
 };
 
 // 戰情報告（2026-09-02）：跟上面幾個「只做辨識抽取、不做判斷」的功能不一樣，這是第一個

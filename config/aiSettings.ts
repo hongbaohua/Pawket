@@ -12,6 +12,12 @@ export const GEMINI_MODEL = 'gemini-3-flash-preview';
 // 重試間隔會用指數退避：1秒 → 2秒 → 4秒
 export const OCR_MAX_RETRIES = 3;
 
+// 免費版有「每分鐘最多幾次」的限制。碰到時照 Google 說的秒數等完再繼續，不算進上面的重試次數；
+// 同一份資料最多這樣等幾次，再多就放棄
+export const AI_RATE_LIMIT_MAX_WAITS = 5;
+// Google 沒有告訴我們要等多久時，預設等幾秒
+export const AI_RATE_LIMIT_DEFAULT_WAIT_SECONDS = 60;
+
 // Gemini 回傳的信心度（0~1）低於這個值，這筆交易會被標記為「需要人工確認」
 export const OCR_VERIFY_CONFIDENCE_THRESHOLD = 0.85;
 

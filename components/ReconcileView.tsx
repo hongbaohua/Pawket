@@ -102,6 +102,9 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
   const [aliasPicker, setAliasPicker] = useState<{ row: BankStatementRow; accountId: string; candidates: { userMerchant: string; count: number }[] } | null>(null);
   const [showPasswordRules, setShowPasswordRules] = useState(false);
 
+  // 已經讀成功的檔案結果（檔案id→資料列）。重試時直接拿來用，不再重讀一次、不浪費AI次數。
+  const parsedRowsRef = useRef(new Map<string, BankStatementRow[]>());
+
   const isReading = files.some(f => f.state === 'reading');
   const isBusy = isReading || !!progress;
   const updateFile = (id: string, patch: Partial<StatementFile>) =>
@@ -234,6 +237,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
     setFiles([]);
     setOutcomes(null);
     setError(null);
+    parsedRowsRef.current.clear();
   };
 
   const filesWithoutAccount = files.filter(f => f.state === 'ready' && !f.accountId);
@@ -255,16 +259,27 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
       try {
         // 同一個帳戶的檔案要全部讀成功才比對，少一份就會把那份裡的交易誤判成官方沒出現
         const bankRows: BankStatementRow[] = [];
+        const failures: string[] = [];
         for (const file of files.filter(f => f.accountId === accountId)) {
           current += 1;
-          setProgress(`正在讀第 ${current}／${total} 份（${account.name}）...`);
-          try {
-            const rows = file.text ? await analyzeBankStatementRows(file.text) : await analyzeBankStatementRowsFromFile(file.dataUrl);
-            bankRows.push(...rows.map(r => ({ ...r, sourceFileId: file.id })));
-          } catch (err: any) {
-            throw new Error(`「${file.name}」解析失敗：${err?.message || '請稍後重試'}`);
+          const label = `正在讀第 ${current}／${total} 份（${account.name}）`;
+          setProgress(`${label}...`);
+          const onWait = (seconds: number) => setProgress(`${label}：AI 每分鐘次數到上限，等 ${seconds} 秒後自動繼續，請留在這一頁`);
+          let rows = parsedRowsRef.current.get(file.id);
+          if (!rows) {
+            try {
+              rows = file.text ? await analyzeBankStatementRows(file.text, onWait) : await analyzeBankStatementRowsFromFile(file.dataUrl, onWait);
+              parsedRowsRef.current.set(file.id, rows);
+            } catch (err: any) {
+              // 這份失敗就先記著，同一家剩下的照樣讀完存起來，重試時只需要補讀失敗的
+              failures.push(`「${file.name}」${err?.message || '讀取失敗，請稍後重試'}`);
+              continue;
+            }
           }
+          // 每次比對都給新的id：id會被當成「已對帳紀錄」的key，改選帳戶重跑時不能沿用舊的
+          bankRows.push(...rows.map(r => ({ ...r, id: uuidv4(), sourceFileId: file.id })));
         }
+        if (failures.length > 0) throw new Error(`${failures.join('；')}。${bankRows.length > 0 ? '其他已讀好的不會重讀。' : ''}`);
         if (bankRows.length === 0) throw new Error('沒有讀到任何交易資料，請確認檔案內容');
         done.push({ accountId, result: reconcile(account, bankRows, transactions, reconciledRows) });
       } catch (err: any) {
