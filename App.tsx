@@ -122,6 +122,8 @@ const App: React.FC = () => {
   // 還沒執行），這時記憶只撐到重新整理，對帳畫面會明講，不讓Ivy以為有記住。
   const [reconciledRows, setReconciledRows] = useState<ReconciledBankRow[]>([]);
   const [reconcileMemoryError, setReconcileMemoryError] = useState(false);
+  // 最近一次存檔的進度。重新讀取記帳資料前要先等它寫完，不然會讀回修改前的舊內容。
+  const lastSaveRef = useRef<Promise<unknown>>(Promise.resolve());
   const [sharedExpenses, setSharedExpenses] = useState<SharedExpense[]>([]);
   // 共同支出／代墊分帳(階段7)：正在設定分攤明細的交易(開EditTransactionModal時的「設定
   // 分攤明細」按鈕觸發)，跟「應收應付總覽」清單彈窗，是兩個獨立的入口但共用同一份資料。
@@ -605,6 +607,7 @@ const App: React.FC = () => {
         for (const id of removedIds) await dbDeleteTransaction(id);
         await upsertTransactions(userId, savedTxs);
       })().catch(err => console.error('儲存交易失敗', err));
+      lastSaveRef.current = txSaved;
       if (bankRowStillFits) {
         txSaved.then(() => Promise.all(savedTxs.map(t => dbSetReconcileStatus(t.id, 'matched'))))
           .catch(err => console.error('更新對帳狀態失敗', err));
@@ -709,6 +712,26 @@ const App: React.FC = () => {
     }
   };
 
+  // 對帳模組用：比對前重新讀一次記帳。App平常只在打開頁面時讀一次，在手機或另一個分頁
+  // 改過的內容這裡不會知道，拿舊資料比對就會把已經改好的又列成「沒出現」。
+  const handleRefreshForReconcile = async () => {
+    await lastSaveRef.current;
+    const [latestTransactions, savedRows] = await Promise.all([
+      fetchTransactions(),
+      fetchReconciledBankRows().catch(err => {
+        console.error('載入已對帳紀錄失敗', err);
+        setReconcileMemoryError(true);
+        return [] as ReconciledBankRow[];
+      }),
+    ]);
+    // 剛對到、還在背景寫入的紀錄資料庫可能還沒有，保留本機的
+    const savedIds = new Set(savedRows.map(r => r.id));
+    const latestRows = [...savedRows, ...reconciledRows.filter(r => !savedIds.has(r.id))];
+    setTransactions(latestTransactions);
+    setReconciledRows(latestRows);
+    return { transactions: latestTransactions, reconciledRows: latestRows };
+  };
+
   // 對帳模組用：把比對結果(matched/pending_settlement/missing_official)寫回對應交易，
   // 畫面先樂觀更新，背景才真的寫進Supabase。
   const handleApplyReconcileStatuses = (updates: { transactionId: string; status: ReconcileStatus }[]) => {
@@ -726,7 +749,7 @@ const App: React.FC = () => {
     setTransactions(prev => prev.some(t => t.id === tx.id) ? prev.map(t => t.id === tx.id ? tx : t) : [tx, ...prev]);
     setTransferModalState({ open: false });
     if (userId) {
-      upsertTransaction(userId, tx).catch(err => console.error('儲存轉帳失敗', err));
+      lastSaveRef.current = upsertTransaction(userId, tx).catch(err => console.error('儲存轉帳失敗', err));
       logActivity('transfer', `${existingTx ? '編輯' : '新增'}一筆帳戶互轉「${tx.merchant || ''}」`, [tx.id], existingTx ? [existingTx] : []);
     }
   };
@@ -1198,6 +1221,7 @@ const App: React.FC = () => {
             passwordRules={statementPasswordRules}
             onSavePasswordRule={handleSaveStatementPasswordRule}
             onRememberRows={handleRememberReconciledRows}
+            onRefreshData={handleRefreshForReconcile}
             onAddFromBankRow={handleAddFromBankRow}
             onEditTransaction={(t: Transaction) => openEditor(t)}
             onApplyReconcileStatuses={handleApplyReconcileStatuses}

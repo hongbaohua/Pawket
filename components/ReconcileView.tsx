@@ -55,6 +55,7 @@ interface ReconcileViewProps {
   passwordRules: Record<string, StatementPasswordRule>;
   onSavePasswordRule: (accountId: string, rule: StatementPasswordRule) => void;
   onRememberRows: (rows: ReconciledBankRow[]) => void;
+  onRefreshData: () => Promise<{ transactions: Transaction[]; reconciledRows: ReconciledBankRow[] }>;
   onAddFromBankRow: (prefilled: Transaction, row: BankStatementRow, accountId: string) => void;
   onEditTransaction: (tx: Transaction) => void;
   onApplyReconcileStatuses: (updates: { transactionId: string; status: ReconcileStatus }[]) => void;
@@ -82,7 +83,7 @@ interface AccountOutcome {
 type PasswordKind = 'id' | 'other';
 
 const ReconcileView: React.FC<ReconcileViewProps> = ({
-  accounts, transactions, merchantAliases, reconciledRows, memoryError, passwordRules, onSavePasswordRule, onRememberRows,
+  accounts, transactions, merchantAliases, reconciledRows, memoryError, passwordRules, onSavePasswordRule, onRememberRows, onRefreshData,
   onAddFromBankRow, onEditTransaction, onApplyReconcileStatuses, onOpenAccountsModal
 }) => {
   const activeAccounts = accounts.filter(a => !a.isArchived);
@@ -260,6 +261,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
     setError(null);
     const targets = onlyAccountId ? [onlyAccountId] : usedAccountIds;
     const total = files.filter(f => targets.includes(f.accountId)).length;
+    const rowsByAccount = new Map<string, BankStatementRow[]>();
     const done: AccountOutcome[] = [];
     let current = 0;
 
@@ -293,12 +295,35 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
         }
         if (failures.length > 0) throw new Error(`${failures.join('；')}。${bankRows.length > 0 ? '其他已讀好的不會重讀。' : ''}`);
         if (readCount === 0) throw new Error('沒有讀到任何交易資料，請確認檔案內容');
-        done.push({ accountId, result: reconcile(account, bankRows, transactions, reconciledRows) });
+        rowsByAccount.set(accountId, bankRows);
       } catch (err: any) {
         console.error('對帳解析失敗', err);
         done.push({ accountId, error: err?.message || '解析失敗，請重試' });
       }
     }
+
+    // 檔案都讀完才去拿最新的記帳來比（讀檔可能要等好幾分鐘，這段時間也可能又改了）
+    setProgress('正在跟最新的記帳比對...');
+    let latest: Awaited<ReturnType<typeof onRefreshData>>;
+    try {
+      latest = await onRefreshData();
+    } catch (err) {
+      console.error('重新讀取記帳失敗', err);
+      setError('讀不到最新的記帳資料，請確認網路後再按一次。對帳單已經讀好，不會重讀。');
+      setProgress(null);
+      return;
+    }
+    for (const [accountId, bankRows] of rowsByAccount) {
+      try {
+        done.push({ accountId, result: reconcile(accountById.get(accountId)!, bankRows, latest.transactions, latest.reconciledRows) });
+      } catch (err: any) {
+        console.error('對帳比對失敗', err);
+        done.push({ accountId, error: err?.message || '比對失敗，請重試' });
+      }
+    }
+    done.sort((a, b) => targets.indexOf(a.accountId) - targets.indexOf(b.accountId));
+    const latestById = new Map<string, Transaction>(latest.transactions.map((t): [string, Transaction] => [t.id, t]));
+    const latestGroups = new Map<string, string[]>(groupSplitTransactions(latest.transactions.filter(t => !t.deletedAt)).map((g): [string, string[]] => [g.merged.id, g.ids]));
 
     // 帳戶互轉會同時出現在兩家銀行，任何一家對到就算對到，不能被另一家的結果蓋掉
     const matchedIds = new Set<string>();
@@ -316,8 +341,8 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
     matchedIds.forEach(id => newStatus.set(id, 'matched'));
     // 只送真的有變化的，避免無意義的重複寫入
     onApplyReconcileStatuses([...newStatus]
-      .flatMap(([id, status]) => (splitGroupById.get(id)?.ids || [id]).map((x): [string, ReconcileStatus] => [x, status]))
-      .filter(([id, status]) => txById.get(id)?.reconcileStatus !== status)
+      .flatMap(([id, status]) => (latestGroups.get(id) || [id]).map((x): [string, ReconcileStatus] => [x, status]))
+      .filter(([id, status]) => latestById.get(id)?.reconcileStatus !== status)
       .map(([transactionId, status]) => ({ transactionId, status })));
     onRememberRows(remember);
 
@@ -625,6 +650,10 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
         <div className="space-y-5 mt-6">
           {progress && <p className="text-sm font-bold text-sky-500 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin" />{progress}</p>}
           {outcomes.map(renderOutcome)}
+          <div className="p-4 bg-sky-50 border border-sky-100 rounded-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <p className="text-sm font-bold text-sky-600">改好記帳後按這裡，會用最新的資料再比一次，不用重新上傳。</p>
+            <button onClick={() => handleParse()} disabled={!canParse} className="px-4 py-2 bg-sky-400 text-white rounded-xl font-bold text-sm hover:bg-sky-500 transition shrink-0 disabled:opacity-40">重新比對</button>
+          </div>
         </div>
       )}
 
