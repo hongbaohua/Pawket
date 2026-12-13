@@ -3,7 +3,7 @@
 // 轉成資料表用的欄位格式（snake_case、攤平），反之亦然。
 
 import { supabase } from './supabaseClient';
-import { Transaction, Account, AccountType, L1Category, Discount, TransactionItem, SpecialTag, WishlistItem, ReconcileStatus, MerchantAlias, MerchantAliasCandidate, SharedExpense, SharedExpenseParticipant, ActivityLogEntry, ActivityActionType, AiReport, AiReportContent, TimeScope } from '../types';
+import { Transaction, Account, AccountType, L1Category, Discount, TransactionItem, SpecialTag, WishlistItem, ReconcileStatus, ReconciledBankRow, MerchantAlias, MerchantAliasCandidate, SharedExpense, SharedExpenseParticipant, ActivityLogEntry, ActivityActionType, AiReport, AiReportContent, TimeScope } from '../types';
 
 // ── 帳戶 ──
 
@@ -260,6 +260,57 @@ export const deleteAllTransactions = async (userId: string): Promise<void> => {
 // 這段時間手動改過、還沒同步回本機state的其他欄位覆蓋掉）。
 export const setReconcileStatus = async (id: string, status: ReconcileStatus | null): Promise<void> => {
   const { error } = await supabase.from('transactions').update({ reconcile_status: status }).eq('id', id);
+  if (error) throw error;
+};
+
+// ── 已對過帳的銀行資料列（migration_010） ──
+
+interface ReconciledBankRowRow {
+  id: string;
+  account_id: string;
+  transaction_id: string;
+  date: string;
+  amount: number;
+  flow_type: 'debit' | 'credit';
+  raw_description: string | null;
+  last4: string | null;
+}
+
+// 跟fetchTransactions一樣要分頁，Supabase一次最多回1000筆
+export const fetchReconciledBankRows = async (): Promise<ReconciledBankRow[]> => {
+  const PAGE_SIZE = 1000;
+  const rows: ReconciledBankRowRow[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase.from('reconciled_bank_rows').select('*')
+      .order('date', { ascending: true }).order('id', { ascending: true }).range(from, from + PAGE_SIZE - 1);
+    if (error) throw error;
+    rows.push(...(data as ReconciledBankRowRow[]));
+    if (data.length < PAGE_SIZE) break;
+  }
+  return rows.map(r => ({
+    id: r.id,
+    accountId: r.account_id,
+    transactionId: r.transaction_id,
+    date: r.date,
+    amount: Number(r.amount),
+    flowType: r.flow_type,
+    rawDescription: r.raw_description || undefined,
+    last4: r.last4 || undefined,
+  }));
+};
+
+export const upsertReconciledBankRows = async (userId: string, rows: ReconciledBankRow[]): Promise<void> => {
+  const { error } = await supabase.from('reconciled_bank_rows').upsert(rows.map(r => ({
+    id: r.id,
+    user_id: userId,
+    account_id: r.accountId,
+    transaction_id: r.transactionId,
+    date: r.date,
+    amount: r.amount,
+    flow_type: r.flowType,
+    raw_description: r.rawDescription || null,
+    last4: r.last4 || null,
+  })));
   if (error) throw error;
 };
 

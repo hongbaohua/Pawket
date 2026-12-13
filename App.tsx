@@ -3,6 +3,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { List, PieChart as PieIcon, Pencil, ArrowUpRight, ArrowDownRight, TrendingUp, Download, Upload, Cat, PawPrint, Fish, Coffee, Home, Utensils, Car, PiggyBank, Wallet, Plus, Trash2, RotateCcw, Target, Search, X, Filter, ChevronDown, ChevronUp, CornerDownRight, CreditCard, Coins, Divide, Undo2, LogOut, Repeat, FileSearch, History, Settings, Copy } from 'lucide-react';
 import Dashboard from './components/Dashboard';
 import ReconcileView from './components/ReconcileView';
+import { toReconciledRow } from './services/reconciliationService';
 import EditTransactionModal, { EditSaveOptions } from './components/EditTransactionModal';
 import { mergeSplitGroup } from './services/splitService';
 import BatchCorrectionModal from './components/BatchCorrectionModal';
@@ -19,7 +20,7 @@ import SettingsModal from './components/SettingsModal';
 import { matchesCategoryFilter } from './components/TransactionFilterPanel';
 import LedgerSearchBar from './components/LedgerSearchBar';
 import { parseQuery, buildHaystack, matchesQuery, matchesFieldFilters, resolveDateRange, FieldFilter, DateFilter } from './services/searchService';
-import { Transaction, Account, Budget, Alert, L1Category, CATEGORY_LABELS, TimeScope, WishlistItem, STANDARD_CATEGORIES, PenaltyConfig, SpecialTag, MerchantAlias, ReconcileStatus, SharedExpense, SharedExpenseParticipant, ActivityLogEntry, ActivityActionType, LongTermReserve, AiReport, AiReportContent } from './types';
+import { Transaction, Account, Budget, Alert, L1Category, CATEGORY_LABELS, TimeScope, WishlistItem, STANDARD_CATEGORIES, PenaltyConfig, SpecialTag, MerchantAlias, ReconcileStatus, ReconciledBankRow, BankStatementRow, SharedExpense, SharedExpenseParticipant, ActivityLogEntry, ActivityActionType, LongTermReserve, AiReport, AiReportContent } from './types';
 import { generateMonthlyPacingAlerts, getDateRange, findSimilarTransactions, calculateWishlistMetrics, formatMoney, getItemAmount } from './services/logicService';
 import { DEFAULT_PENALTY_CONFIG } from './config/financialRules';
 import { supabase, isSupabaseConfigured } from './lib/supabaseClient';
@@ -29,10 +30,12 @@ import {
   deleteAllTransactions, fetchWishlistItems, upsertWishlistItems, deleteWishlistItem as dbDeleteWishlistItem,
   fetchDeletedTransactions, restoreTransaction, permanentlyDeleteTransaction,
   fetchMerchantAliases, upsertMerchantAlias, setReconcileStatus as dbSetReconcileStatus,
+  fetchReconciledBankRows, upsertReconciledBankRows,
   fetchSharedExpenses, upsertSharedExpense,
   fetchActivityLog, insertActivityLog, markActivityLogRestored,
   fetchAiReports, insertAiReport
 } from './lib/db';
+import { StatementPasswordRule } from './config/bankKeywords';
 import type { Session } from '@supabase/supabase-js';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -115,6 +118,10 @@ const App: React.FC = () => {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [merchantAliases, setMerchantAliases] = useState<MerchantAlias[]>([]);
+  // 已經對過帳的銀行資料列。reconcileMemoryError=true代表讀/寫資料庫失敗（例如migration_010
+  // 還沒執行），這時記憶只撐到重新整理，對帳畫面會明講，不讓Ivy以為有記住。
+  const [reconciledRows, setReconciledRows] = useState<ReconciledBankRow[]>([]);
+  const [reconcileMemoryError, setReconcileMemoryError] = useState(false);
   const [sharedExpenses, setSharedExpenses] = useState<SharedExpense[]>([]);
   // 共同支出／代墊分帳(階段7)：正在設定分攤明細的交易(開EditTransactionModal時的「設定
   // 分攤明細」按鈕觸發)，跟「應收應付總覽」清單彈窗，是兩個獨立的入口但共用同一份資料。
@@ -151,6 +158,18 @@ const App: React.FC = () => {
         if (!cancelled) setDataLoading(false);
       }
     })();
+    return () => { cancelled = true; };
+  }, [userId]);
+
+  // 跟上面的主要資料分開載入：這張表讀不到時只影響對帳，不該讓整個App載入失敗。
+  useEffect(() => {
+    setReconciledRows([]);
+    setReconcileMemoryError(false);
+    if (!userId) return;
+    let cancelled = false;
+    fetchReconciledBankRows()
+      .then(rows => { if (!cancelled) setReconciledRows(prev => [...rows, ...prev.filter(p => !rows.some(r => r.id === p.id))]); })
+      .catch(err => { console.error('載入已對帳紀錄失敗', err); if (!cancelled) setReconcileMemoryError(true); });
     return () => { cancelled = true; };
   }, [userId]);
 
@@ -199,6 +218,13 @@ const App: React.FC = () => {
   const handleSaveDashboardSettings = async (settings: { cycleStartDay: number; penaltyConfig: PenaltyConfig }) => {
       const { error } = await supabase.auth.updateUser({ data: settings });
       if (error) { console.error('更新首頁設定失敗', error); alert('儲存失敗，請檢查主控台錯誤訊息。'); }
+  };
+
+  // 各帳戶對帳單PDF的密碼「規則」(身分證全碼/末六碼/其他)，只存規則，密碼本身從不儲存。
+  const statementPasswordRules: Record<string, StatementPasswordRule> = session?.user.user_metadata?.statementPasswordRules ?? {};
+  const handleSaveStatementPasswordRule = async (accountId: string, rule: StatementPasswordRule) => {
+      const { error } = await supabase.auth.updateUser({ data: { statementPasswordRules: { ...statementPasswordRules, [accountId]: rule } } });
+      if (error) { console.error('更新對帳單密碼規則失敗', error); alert('儲存失敗，請檢查主控台錯誤訊息。'); }
   };
 
   const [wishlistItems, setWishlistItems] = useState<WishlistItem[]>([]);
@@ -302,7 +328,9 @@ const App: React.FC = () => {
   };
   // 對帳模組「新增這筆」流程用：記著這次開EditTransactionModal是為了補一列銀行對帳單的
   // missing_manual資料，存檔成功後要順便把這次確認的商家名稱學起來，記進商家別名候選清單。
-  const [pendingAliasLearn, setPendingAliasLearn] = useState<{ officialPattern: string; accountId?: string } | null>(null);
+  // 存檔後這列銀行資料也算對過帳了。transactionId用來確認「存的真的是這一筆」，
+  // 不是取消之後又去新增/編輯別筆。
+  const [pendingBankRow, setPendingBankRow] = useState<{ row: BankStatementRow; accountId: string; transactionId: string } | null>(null);
   const [transferModalState, setTransferModalState] = useState<{ open: boolean; transaction?: Transaction }>({ open: false });
   const [batchCandidates, setBatchCandidates] = useState<Transaction[]>([]);
   const [batchSource, setBatchSource] = useState<Transaction | null>(null);
@@ -518,7 +546,10 @@ const App: React.FC = () => {
     const existingTx = transactions.find(t => t.id === updatedTx.id);
     // 分裝：一次寫入拆好的所有子交易，移除舊群組裡沒沿用到的子交易
     const split = options?.splitResult;
-    const savedTxs = split ? split.children : [updatedTx];
+    const fromBankRow = pendingBankRow?.transactionId === updatedTx.id ? pendingBankRow : null;
+    const bankRowStillFits = !!fromBankRow && [updatedTx.accountId, updatedTx.fromAccountId, updatedTx.toAccountId].includes(fromBankRow.accountId);
+    const savedTxs: Transaction[] = (split ? split.children : [updatedTx])
+      .map(t => bankRowStillFits ? { ...t, reconcileStatus: 'matched' } : t);
     const removedIds = new Set(split?.removedIds || []);
     const savedIds = new Set(savedTxs.map(t => t.id));
     const beforeSnapshot = transactions.filter(t => savedIds.has(t.id) || removedIds.has(t.id));
@@ -569,6 +600,10 @@ const App: React.FC = () => {
         for (const id of removedIds) await dbDeleteTransaction(id);
         await upsertTransactions(userId, savedTxs);
       })().catch(err => console.error('儲存交易失敗', err));
+      if (bankRowStillFits) {
+        txSaved.then(() => Promise.all(savedTxs.map(t => dbSetReconcileStatus(t.id, 'matched'))))
+          .catch(err => console.error('更新對帳狀態失敗', err));
+      }
       // 當場儲值：連帶產生的那筆帳戶互轉也要一併存進資料庫，不然重整頁面就消失了。
       if (options?.additionalTransfer) {
         upsertTransaction(userId, options.additionalTransfer).catch(err => console.error('儲存儲值交易失敗', err));
@@ -586,9 +621,12 @@ const App: React.FC = () => {
     // 對帳模組「新增這筆」流程：這次存檔如果是為了補一列銀行對帳單資料，把這次確認的
     // 商家名稱學起來（既有候選+1次，或新增一筆候選），下次同樣的銀行代碼出現時就有
     // 建議可以選（商家別名的「問一次、記住」第三層邏輯）。
-    if (pendingAliasLearn && updatedTx.merchant.trim() && userId) {
-      const pattern = pendingAliasLearn.officialPattern;
-      const scopeAccountId = pendingAliasLearn.accountId;
+    if (bankRowStillFits) {
+      handleRememberReconciledRows([toReconciledRow(fromBankRow.row, fromBankRow.accountId, savedTxs[0].id)]);
+    }
+    if (fromBankRow?.row.rawDescription && updatedTx.merchant.trim() && userId) {
+      const pattern = fromBankRow.row.rawDescription;
+      const scopeAccountId = fromBankRow.accountId;
       const merchantName = updatedTx.merchant.trim();
       const existing = merchantAliases.find(a => a.officialPattern === pattern && (a.accountId || undefined) === scopeAccountId);
       const nextAlias: MerchantAlias = existing
@@ -602,14 +640,24 @@ const App: React.FC = () => {
       setMerchantAliases(prev => [...prev.filter(a => a.id !== nextAlias.id), nextAlias]);
       upsertMerchantAlias(userId, nextAlias).catch(err => console.error('儲存商家別名失敗', err));
     }
-    setPendingAliasLearn(null);
+    setPendingBankRow(null);
   };
 
   // 對帳模組用：從一列銀行對帳單資料開「新增交易」，日期/金額/帳戶先幫Ivy帶好。
-  // officialPattern有值的話代表這次存檔要順便學商家別名（見上面handleEditSave）。
-  const handleAddFromBankRow = (prefilled: Transaction, officialPattern?: string) => {
-    setPendingAliasLearn(officialPattern ? { officialPattern, accountId: prefilled.accountId } : null);
+  // 存檔時會順便學商家別名、並記住這列銀行資料已經對過（見上面handleEditSave）。
+  const handleAddFromBankRow = (prefilled: Transaction, row: BankStatementRow, accountId: string) => {
+    setPendingBankRow({ row, accountId, transactionId: prefilled.id });
     setEditingTransaction(prefilled);
+  };
+
+  // 對帳模組用：記住這些銀行資料列已經對過帳，下次上傳重疊到就不會再列出來。
+  const handleRememberReconciledRows = (rows: ReconciledBankRow[]) => {
+    if (rows.length === 0) return;
+    setReconciledRows(prev => [...prev.filter(p => !rows.some(r => r.id === p.id)), ...rows]);
+    if (userId) {
+      upsertReconciledBankRows(userId, rows)
+        .catch(err => { console.error('儲存已對帳紀錄失敗', err); setReconcileMemoryError(true); });
+    }
   };
 
   // 共同支出／代墊分帳(階段7)用：EditTransactionModal的「設定分攤明細」存檔時呼叫，
@@ -1140,6 +1188,11 @@ const App: React.FC = () => {
             accounts={accounts}
             transactions={transactions}
             merchantAliases={merchantAliases}
+            reconciledRows={reconciledRows}
+            memoryError={reconcileMemoryError}
+            passwordRules={statementPasswordRules}
+            onSavePasswordRule={handleSaveStatementPasswordRule}
+            onRememberRows={handleRememberReconciledRows}
             onAddFromBankRow={handleAddFromBankRow}
             onEditTransaction={(t: Transaction) => openEditor(t)}
             onApplyReconcileStatuses={handleApplyReconcileStatuses}
@@ -1458,7 +1511,7 @@ const App: React.FC = () => {
           </div>
         )}
       </main>
-      {editingTransaction && <EditTransactionModal key={editingTransaction.id} transaction={editingTransaction} splitGroup={editingSplitGroup || undefined} startInSplitMode={editingStartSplit} allTransactions={transactions} accounts={accounts} customCategoryHistory={customCategoryHistory} sharedExpenses={sharedExpenses} onTagAction={handleTagAction} onManageSharedExpense={setManagingSharedExpenseTx} onClose={() => { closeEditor(); setPendingAliasLearn(null); }} onSave={handleEditSave} />}
+      {editingTransaction && <EditTransactionModal key={editingTransaction.id} transaction={editingTransaction} splitGroup={editingSplitGroup || undefined} startInSplitMode={editingStartSplit} allTransactions={transactions} accounts={accounts} customCategoryHistory={customCategoryHistory} sharedExpenses={sharedExpenses} onTagAction={handleTagAction} onManageSharedExpense={setManagingSharedExpenseTx} onClose={() => { closeEditor(); setPendingBankRow(null); }} onSave={handleEditSave} />}
       {managingSharedExpenseTx && (
         <SharedExpenseModal
           transaction={managingSharedExpenseTx}

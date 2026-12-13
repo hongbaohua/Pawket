@@ -107,8 +107,8 @@ export interface Transaction {
 export type ReconcileStatus = 'matched' | 'pending_settlement' | 'missing_manual' | 'missing_official';
 
 // 對帳專用：從銀行對帳單抽出來的一列原始資料，刻意不是Transaction的子集——
-// 完全不猜分類/商家，只有比對需要的欄位。這一列本身不落地存資料庫，只存在
-// 對帳畫面的暫存state，這次對帳處理完就丟棄。
+// 完全不猜分類/商家，只有比對需要的欄位。對到記帳的列會存成下面的ReconciledBankRow，
+// 沒對到的只存在對帳畫面的暫存state。
 export interface BankStatementRow {
   id: string;
   date: string; // YYYY-MM-DD，銀行認定的交易/入帳日
@@ -116,6 +116,20 @@ export interface BankStatementRow {
   flowType: 'debit' | 'credit'; // debit=錢離開這個帳戶，credit=錢進這個帳戶
   rawDescription?: string; // 銀行原始顯示文字，月結單常見完全沒有商家描述
   last4?: string; // 卡號末四碼（選填）
+  sourceFileId?: string; // 這次上傳的哪一個檔案（只在畫面上用，不存）
+}
+
+// 已經對過帳的一列銀行資料＋它對到哪一筆記帳。下次上傳的對帳單重疊到同一列時，
+// 靠這個認出「之前就對過了」，不會再列出來一次。
+export interface ReconciledBankRow {
+  id: string; // 沿用當時BankStatementRow的id
+  accountId: string;
+  transactionId: string;
+  date: string;
+  amount: number;
+  flowType: 'debit' | 'credit';
+  rawDescription?: string;
+  last4?: string;
 }
 
 // 商家別名：候選清單結構，不假設「一個銀行代碼=一個固定商家」——查證過近2成

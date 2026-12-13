@@ -404,22 +404,22 @@ const shots = {
     await pdfPage.close();
 
     await home(page, 'reconcile');
-    await page.select('select', await page.evaluate(() => {
-      const sel = document.querySelector('select');
-      return [...sel.options].find(o => o.textContent.includes('喵喵銀行')).value;
-    }));
-    await sleep(800);
+    // 2026-12-13起：先上傳、App自動猜帳戶，選單在檔案那一列（猜不出來時這裡補選）
     const input = await page.$('input[type=file]');
     await input.uploadFile(STATEMENT_PDF);
-    await sleep(1500);
+    const FILE_ACCOUNT = 'select[aria-label$="的帳戶"]';
+    await page.waitForSelector(FILE_ACCOUNT, { timeout: 30000 });
+    await page.select(FILE_ACCOUNT, await page.evaluate(q =>
+      [...document.querySelector(q).options].find(o => o.textContent.includes('喵喵銀行')).value, FILE_ACCOUNT));
+    await sleep(500);
     await click(page, '開始比對');
     for (let i = 0; i < 40; i++) {
       await sleep(3000);
-      const done = await page.evaluate(() => /已比對成功|全部對得上|解析失敗/.test(document.body.innerText));
+      const done = await page.evaluate(() => /這次對到|全部對得上|解析失敗/.test(document.body.innerText));
       if (done) break;
     }
     await shot(page, '51_餵食核對_比對結果', { maxH: 2200 });
-    await click(page, '查看這份對帳單的完整原始資料');
+    await click(page, '查看對帳單的完整原始資料');
     await sleep(800);
     await shot(page, '52_餵食核對_逐筆原始資料', { maxH: 2400 });
   },
