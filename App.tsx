@@ -1232,7 +1232,7 @@ const App: React.FC = () => {
                  <button onClick={handleExport} className="flex items-center gap-2 px-5 py-2.5 text-sm font-bold text-white bg-amber-400 hover:bg-amber-500 rounded-2xl transition shadow-lg shadow-amber-100 active:scale-95"><Download className="w-4 h-4" />備份</button>
               </div>
             </div>
-            <div className="px-8 py-6 border-b border-orange-50 bg-[#FFFBF5]/30 no-print">
+            <div className="px-4 sm:px-8 py-4 border-b border-orange-50 bg-[#FFFBF5]/30 no-print">
                  <LedgerSearchBar
                    transactions={transactions}
                    dateScopedTransactions={ledgerDateScoped}

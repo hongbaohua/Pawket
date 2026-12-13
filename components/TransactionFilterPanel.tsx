@@ -10,7 +10,6 @@ interface CategoryFilterPanelProps {
   transactions: Transaction[];
   selected: Set<string>;
   onToggle: (key: string) => void;
-  onClear: () => void;
 }
 
 // 篩選鍵的編碼方式：純L1是"L1"本身；L2是"L1::L2"；L3是"L1::L2::L3"——
@@ -35,7 +34,7 @@ interface L3Node { l3: string; count: number; key: string }
 interface L2Node { l2: string; count: number; key: string; l3s: L3Node[] }
 interface L1Node { l1: L1Category; count: number; l2s: L2Node[] }
 
-const TransactionFilterPanel: React.FC<CategoryFilterPanelProps> = ({ transactions, selected, onToggle, onClear }) => {
+const TransactionFilterPanel: React.FC<CategoryFilterPanelProps> = ({ transactions, selected, onToggle }) => {
   const [expandedL1, setExpandedL1] = useState<Set<string>>(new Set());
   const [expandedL2, setExpandedL2] = useState<Set<string>>(new Set());
 
@@ -131,9 +130,6 @@ const TransactionFilterPanel: React.FC<CategoryFilterPanelProps> = ({ transactio
           </div>
         );
       })}
-      {selected.size > 0 && (
-        <button type="button" onClick={onClear} className="text-xs font-bold text-slate-400 hover:text-rose-500 transition">清除篩選（已選{selected.size}項）</button>
-      )}
     </div>
   );
 };

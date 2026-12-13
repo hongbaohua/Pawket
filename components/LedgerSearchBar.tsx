@@ -1,7 +1,10 @@
 // 罐罐明細本的查找列（2026-10-19重做，見 services/searchService.ts 的說明）：
-// 搜尋框＋打字建議、日期篩選、常用分類快速標籤、目前生效的篩選標籤、結果統計。
-import React, { useMemo, useRef, useState } from 'react';
-import { Search, X, Filter, CalendarDays, Store, Tag, ShoppingBag, Wallet, Hash, ArrowUpDown } from 'lucide-react';
+// 2026-12-13 排版收斂：原本日期／類型／帳戶／分類全部攤平成好幾排按鈕，太佔版面。
+// 現在只留兩排——①搜尋框＋「日期／帳戶／分類」三顆下拉鈕（選了什麼直接寫在鈕上）
+// ②收支類型分段切換＋結果統計。選項收進下拉面板：桌機是浮動選單，手機是底部抽屜。
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Search, X, CalendarDays, Store, Tag, ShoppingBag, Wallet, Hash, ChevronDown, Check } from 'lucide-react';
 import { Transaction, Account, CATEGORY_LABELS, L1Category } from '../types';
 import TransactionFilterPanel, { buildFilterKey } from './TransactionFilterPanel';
 import { FieldFilter, TypeFilter, DateFilter, DatePreset, DATE_PRESET_LABELS, buildSuggestions, Suggestion, resolveDateRange } from '../services/searchService';
@@ -26,13 +29,24 @@ interface Props {
 }
 
 const TYPE_OPTIONS: { key: TypeFilter; label: string; on: string }[] = [
-  { key: 'all', label: '全部', on: 'bg-slate-600 text-white shadow-sm' },
-  { key: 'expense', label: '支出', on: 'bg-rose-500 text-white shadow-sm' },
-  { key: 'income', label: '收入', on: 'bg-emerald-500 text-white shadow-sm' },
-  { key: 'transfer', label: '互轉', on: 'bg-sky-500 text-white shadow-sm' },
+  { key: 'all', label: '全部', on: 'text-slate-700' },
+  { key: 'expense', label: '支出', on: 'text-rose-500' },
+  { key: 'income', label: '收入', on: 'text-emerald-600' },
+  { key: 'transfer', label: '互轉', on: 'text-sky-600' },
 ];
 
 const PRESETS: DatePreset[] = ['all', 'today', 'week', 'month', 'last_month', 'last30', 'year', 'day', 'custom'];
+
+type PanelKind = 'date' | 'account' | 'category';
+const PANEL_TITLE: Record<PanelKind, string> = { date: '日期', account: '帳戶', category: '分類' };
+const PANEL_WIDTH: Record<PanelKind, number> = { date: 320, account: 280, category: 360 };
+const DATE_INPUT_CLASS = 'flex-1 min-w-0 px-2 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 outline-none focus:border-amber-400';
+
+// 按鈕上的短日期：今年的只寫 月/日，其他年份才帶年份
+const shortDate = (ymd: string) => {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return `${y === new Date().getFullYear() ? '' : `${y}/`}${m}/${d}`;
+};
 
 // 指定日期的前一天／後一天
 const shiftDay = (ymd: string, delta: number) => {
@@ -62,9 +76,45 @@ const LedgerSearchBar: React.FC<Props> = ({
   dateFilter, setDateFilter, typeFilter, setTypeFilter, summary,
 }) => {
   const [focused, setFocused] = useState(false);
-  const [showAllCategories, setShowAllCategories] = useState(false);
+  const [openPanel, setOpenPanel] = useState<PanelKind | null>(null);
+  const [panelPos, setPanelPos] = useState<{ top: number; left: number } | null>(null); // null＝手機底部抽屜
   const [highlight, setHighlight] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const triggerRefs = useRef<Partial<Record<PanelKind, HTMLButtonElement | null>>>({});
+
+  // 明細本外框有 overflow-hidden，面板放在裡面會被切掉，所以掛到 body 上，用按鈕的位置定位。
+  useLayoutEffect(() => {
+    if (!openPanel) return;
+    const place = () => {
+      const r = triggerRefs.current[openPanel]?.getBoundingClientRect();
+      if (!r || window.innerWidth < 640) { setPanelPos(null); return; }
+      const width = PANEL_WIDTH[openPanel];
+      const groupRight = triggerRefs.current.category!.getBoundingClientRect().right; // 面板不超出這排按鈕的右緣
+      const left = Math.max(16, Math.min(r.left, groupRight - width));
+      setPanelPos({ top: r.bottom + window.scrollY + 8, left: left + window.scrollX });
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, [openPanel]);
+
+  useEffect(() => {
+    if (!openPanel) return;
+    const onDown = (e: MouseEvent) => {
+      const el = e.target as HTMLElement;
+      if (panelRef.current?.contains(el) || el.closest('[data-ledger-filter]')) return;
+      setOpenPanel(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      triggerRefs.current[openPanel]?.focus();
+      setOpenPanel(null);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
+  }, [openPanel]);
 
   // 目前正在打的字（最後一個空白之後）
   const currentWord = useMemo(() => {
@@ -93,7 +143,7 @@ const LedgerSearchBar: React.FC<Props> = ({
     inputRef.current?.focus();
   };
 
-  // 常用分類快速標籤：目前日期範圍內筆數最多的次分類，點一下就篩
+  // 常用分類（分類面板最上面）：目前日期範圍內筆數最多的次分類，點一下就篩
   const quickCategories = useMemo(() => {
     const counts = new Map<string, { l1: L1Category; l2: string; n: number }>();
     dateScopedTransactions.forEach(t => {
@@ -103,10 +153,10 @@ const LedgerSearchBar: React.FC<Props> = ({
       const e = counts.get(key) || { l1: t.category.l1, l2: t.category.l2, n: 0 };
       e.n++; counts.set(key, e);
     });
-    return [...counts.entries()].sort((a, b) => b[1].n - a[1].n).slice(0, 10);
+    return [...counts.entries()].sort((a, b) => b[1].n - a[1].n).slice(0, 8);
   }, [dateScopedTransactions, typeFilter]);
 
-  // 帳戶按鈕：跟搜尋建議點出來的帳戶標籤是同一份篩選（fieldFilters），兩邊會同步亮起來。
+  // 帳戶清單：跟搜尋建議點出來的帳戶標籤是同一份篩選（fieldFilters），兩邊會同步亮起來。
   // 筆數跟著日期和收支類型走；已封存的帳戶只有在範圍內有紀錄（或已經選起來）才列出來。
   const accountOptions = useMemo(() => {
     const counts = new Map<string, number>();
@@ -134,16 +184,151 @@ const LedgerSearchBar: React.FC<Props> = ({
     setTypeFilter('all');
   };
 
+  // 三顆下拉鈕上的文字：沒選就寫名稱，選一個寫那個，選多個寫「第一個 +N」（+N 分開放，名字太長被截斷時才不會跟著不見）
+  const dateLabel = dateFilter.preset === 'all' || (dateFilter.preset === 'custom' && !dateFilter.start && !dateFilter.end) ? '日期'
+    : dateFilter.preset === 'day' && range ? shortDate(range.start)
+    : dateFilter.preset === 'custom' ? `${dateFilter.start ? shortDate(dateFilter.start) : ''}～${dateFilter.end ? shortDate(dateFilter.end) : ''}`
+    : DATE_PRESET_LABELS[dateFilter.preset];
+  const accountFilters = fieldFilters.filter(f => f.kind === 'account');
+  const otherFilters = fieldFilters.filter(f => f.kind !== 'account');
+  const clearAccounts = () => setFieldFilters(otherFilters);
+
+  const triggers: { kind: PanelKind; icon: React.ReactNode; label: string; extra?: number; active: boolean }[] = [
+    { kind: 'date', icon: <CalendarDays className="w-4 h-4 shrink-0" />, label: dateLabel, active: dateFilter.preset !== 'all' },
+    { kind: 'account', icon: <Wallet className="w-4 h-4 shrink-0" />, label: accountFilters[0]?.label ?? '帳戶', extra: accountFilters.length - 1, active: accountFilters.length > 0 },
+    { kind: 'category', icon: <Tag className="w-4 h-4 shrink-0" />, label: selectedTagFilters.size ? describeCategoryKey([...selectedTagFilters][0]) : '分類', extra: selectedTagFilters.size - 1, active: selectedTagFilters.size > 0 },
+  ];
+
+  const pickPreset = (p: DatePreset) => {
+    setDateFilter(
+      p === 'custom' ? { preset: 'custom', start: dateFilter.start || range?.start, end: dateFilter.end || range?.end }
+      : p === 'day' ? { preset: 'day', start: range?.end && dateFilter.preset !== 'all' ? range.end : resolveDateRange({ preset: 'today' })!.start }
+      : { preset: p });
+    if (p !== 'custom' && p !== 'day') setOpenPanel(null); // 這兩個還要再挑日期，面板留著
+  };
+
+  const clearPanel = () => {
+    if (openPanel === 'date') setDateFilter({ preset: 'all' });
+    else if (openPanel === 'account') clearAccounts();
+    else clearTagFilters();
+  };
+
+  const panelBody = openPanel === 'date' ? (
+    <div className="p-4 space-y-3">
+      <div className="grid grid-cols-3 gap-2">
+        {PRESETS.map(p => (
+          <button
+            key={p}
+            type="button"
+            aria-pressed={dateFilter.preset === p}
+            onClick={() => pickPreset(p)}
+            className={`h-10 rounded-xl text-xs font-bold transition ${dateFilter.preset === p ? 'bg-amber-400 text-white' : 'bg-slate-50 text-slate-600 hover:bg-amber-50'}`}
+          >
+            {DATE_PRESET_LABELS[p]}
+          </button>
+        ))}
+      </div>
+      {dateFilter.preset === 'day' && range && (
+        <div className="flex items-center gap-2">
+          <button type="button" aria-label="前一天" onClick={() => setDateFilter({ preset: 'day', start: shiftDay(range.start, -1) })} className="w-9 h-9 bg-slate-50 rounded-xl font-bold text-slate-500 hover:bg-amber-50">‹</button>
+          <input type="date" aria-label="指定日期" value={range.start} onChange={e => e.target.value && setDateFilter({ preset: 'day', start: e.target.value })} className={DATE_INPUT_CLASS} />
+          <button type="button" aria-label="後一天" onClick={() => setDateFilter({ preset: 'day', start: shiftDay(range.start, 1) })} className="w-9 h-9 bg-slate-50 rounded-xl font-bold text-slate-500 hover:bg-amber-50">›</button>
+        </div>
+      )}
+      {dateFilter.preset === 'custom' && (
+        <div className="flex items-center gap-2">
+          <input type="date" aria-label="開始日期" value={dateFilter.start || ''} onChange={e => setDateFilter({ ...dateFilter, start: e.target.value || undefined })} className={DATE_INPUT_CLASS} />
+          <span className="text-slate-300 text-xs">～</span>
+          <input type="date" aria-label="結束日期" value={dateFilter.end || ''} onChange={e => setDateFilter({ ...dateFilter, end: e.target.value || undefined })} className={DATE_INPUT_CLASS} />
+        </div>
+      )}
+    </div>
+  ) : openPanel === 'account' ? (
+    // 可複選，互轉只要有一邊是這個帳戶就會出現
+    <div className="p-2">
+      {accountOptions.length === 0 && <p className="p-4 text-center text-sm text-slate-400">還沒有帳戶</p>}
+      {accountOptions.map(({ account, n, on }) => (
+        <button
+          key={account.id}
+          type="button"
+          role="checkbox"
+          aria-checked={on}
+          onClick={() => toggleAccount(account)}
+          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left hover:bg-slate-50 transition"
+        >
+          <span className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${on ? 'bg-amber-400 border-amber-400 text-white' : 'border-slate-300 bg-white'}`}>{on && <Check className="w-3.5 h-3.5" strokeWidth={3} />}</span>
+          <span className="flex-1 min-w-0 truncate text-sm font-bold text-slate-700">{account.name}</span>
+          <span className="text-xs text-slate-400 tabular-nums">{n}</span>
+        </button>
+      ))}
+    </div>
+  ) : (
+    <div className="p-4 space-y-4">
+      {quickCategories.length > 0 && (
+        <div>
+          <p className="text-xs font-bold text-slate-400 mb-2">常用</p>
+          <div className="flex flex-wrap gap-2">
+            {quickCategories.map(([key, v]) => {
+              const on = selectedTagFilters.has(key);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() => toggleTagFilter(key)}
+                  title={CATEGORY_LABELS[v.l1]}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${on ? 'bg-amber-400 text-white' : 'bg-slate-50 text-slate-600 hover:bg-amber-50'}`}
+                >
+                  {v.l2}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      <div>
+        <p className="text-xs font-bold text-slate-400 mb-2">所有分類</p>
+        <TransactionFilterPanel transactions={transactions} selected={selectedTagFilters} onToggle={toggleTagFilter} />
+      </div>
+    </div>
+  );
+
+  const panel = openPanel && createPortal(
+    <>
+      {!panelPos && <div className="fixed inset-0 z-[90] bg-slate-900/40" onClick={() => setOpenPanel(null)} />}
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-label={`${PANEL_TITLE[openPanel]}篩選`}
+        style={panelPos ? { top: panelPos.top, left: panelPos.left, width: PANEL_WIDTH[openPanel] } : undefined}
+        className={`flex flex-col bg-white shadow-xl ${panelPos ? 'absolute z-40 rounded-2xl border border-slate-200 max-h-[26rem]' : 'fixed inset-x-0 bottom-0 z-[91] rounded-t-3xl max-h-[75dvh]'}`}
+      >
+        {!panelPos && (
+          <div className="flex items-center justify-between px-5 pt-4 pb-2 shrink-0">
+            <h3 className="font-extrabold text-slate-700">{PANEL_TITLE[openPanel]}</h3>
+            <button type="button" aria-label="關閉" onClick={() => setOpenPanel(null)} className="p-2 -mr-2 text-slate-400"><X className="w-5 h-5" /></button>
+          </div>
+        )}
+        <div className="overflow-y-auto overscroll-contain min-h-0">{panelBody}</div>
+        <div className="flex items-center justify-between px-4 py-3 border-t border-slate-100 shrink-0">
+          <button type="button" onClick={clearPanel} disabled={!triggers.find(t => t.kind === openPanel)!.active} className="px-2 py-1.5 text-xs font-bold text-slate-500 hover:text-rose-500 disabled:text-slate-300">清除</button>
+          <button type="button" onClick={() => setOpenPanel(null)} className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-500 text-white text-xs font-bold transition">看 {summary.count} 筆</button>
+        </div>
+      </div>
+    </>,
+    document.body
+  );
+
   return (
     <div className="flex flex-col gap-3">
-      {/* 搜尋框＋建議 */}
-      <div className="flex gap-3">
-        <div className="relative flex-1">
+      {/* 第一排：搜尋框＋三顆下拉鈕 */}
+      <div className="flex flex-col lg:flex-row gap-2">
+        <div className="relative flex-1 min-w-0">
           <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400" />
           <input
             ref={inputRef}
             type="text"
-            placeholder="搜尋商家、品項、分類、帳戶… 也可以打 >500、10/19、-取件"
+            placeholder="搜尋商家、品項，或 >500、10/19、-取件"
             value={searchTerm}
             onChange={e => { setSearchTerm(e.target.value); setHighlight(0); }}
             onFocus={() => setFocused(true)}
@@ -155,7 +340,7 @@ const LedgerSearchBar: React.FC<Props> = ({
               else if (e.key === 'Enter') { e.preventDefault(); applySuggestion(suggestions[highlight]); }
               else if (e.key === 'Escape') setFocused(false);
             }}
-            className="w-full pl-12 pr-10 py-3 bg-white border border-slate-100 rounded-2xl shadow-sm text-slate-700 font-bold outline-none placeholder:font-normal placeholder:text-slate-300 placeholder:text-sm focus:border-amber-300"
+            className="w-full pl-11 pr-10 text-sm h-11 bg-white border border-slate-200 rounded-xl text-slate-700 font-bold outline-none placeholder:font-normal placeholder:text-slate-300 placeholder:text-sm focus:border-amber-400"
           />
           {searchTerm && <button onClick={() => setSearchTerm('')} className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-slate-300"><X className="w-4 h-4" /></button>}
           {suggestions.length > 0 && (
@@ -178,148 +363,70 @@ const LedgerSearchBar: React.FC<Props> = ({
             </div>
           )}
         </div>
-        <button
-          onClick={() => setShowAllCategories(v => !v)}
-          className={`px-4 py-3 rounded-2xl font-bold flex items-center gap-2 transition-all border ${showAllCategories ? 'bg-amber-100 text-amber-600 border-amber-200' : 'bg-white text-slate-500 border-slate-100'}`}
-        >
-          {showAllCategories ? <X className="w-5 h-5" /> : <Filter className="w-5 h-5" />}
-          <span className="hidden sm:inline">所有分類</span>
-        </button>
-      </div>
-
-      {/* 日期 */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <CalendarDays className="w-4 h-4 text-slate-400 mr-1" />
-        {PRESETS.map(p => (
-          <button
-            key={p}
-            type="button"
-            onClick={() => setDateFilter(
-              p === 'custom' ? { preset: 'custom', start: dateFilter.start || range?.start, end: dateFilter.end || range?.end }
-              : p === 'day' ? { preset: 'day', start: range?.end && dateFilter.preset !== 'all' ? range.end : resolveDateRange({ preset: 'today' })!.start }
-              : { preset: p })}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${dateFilter.preset === p ? 'bg-amber-400 text-white shadow-sm' : 'bg-white border border-slate-100 text-slate-500 hover:border-amber-200'}`}
-          >
-            {DATE_PRESET_LABELS[p]}
-          </button>
-        ))}
-        {dateFilter.preset === 'day' && range && (
-          <div className="flex items-center gap-1.5 w-full sm:w-auto mt-1 sm:mt-0 sm:ml-1">
-            <button type="button" onClick={() => setDateFilter({ preset: 'day', start: shiftDay(range.start, -1) })} className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-500 hover:border-amber-300" title="前一天">‹</button>
-            <input type="date" value={range.start} onChange={e => e.target.value && setDateFilter({ preset: 'day', start: e.target.value })} className="flex-1 sm:flex-none px-2 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 outline-none focus:border-amber-300" />
-            <button type="button" onClick={() => setDateFilter({ preset: 'day', start: shiftDay(range.start, 1) })} className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-500 hover:border-amber-300" title="後一天">›</button>
-          </div>
-        )}
-        {dateFilter.preset === 'custom' && (
-          <div className="flex items-center gap-1.5 w-full sm:w-auto mt-1 sm:mt-0 sm:ml-1">
-            <input type="date" value={dateFilter.start || ''} onChange={e => setDateFilter({ ...dateFilter, start: e.target.value || undefined })} className="flex-1 sm:flex-none px-2 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 outline-none focus:border-amber-300" />
-            <span className="text-slate-300 text-xs">～</span>
-            <input type="date" value={dateFilter.end || ''} onChange={e => setDateFilter({ ...dateFilter, end: e.target.value || undefined })} className="flex-1 sm:flex-none px-2 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-600 outline-none focus:border-amber-300" />
-          </div>
-        )}
-        {range && dateFilter.preset !== 'custom' && dateFilter.preset !== 'day' && (
-          <span className="text-[11px] text-slate-400 ml-1">{range.start} ～ {range.end}</span>
-        )}
-      </div>
-
-      {/* 支出／收入／互轉 */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <ArrowUpDown className="w-4 h-4 text-slate-400 mr-1" />
-        {TYPE_OPTIONS.map(o => (
-          <button
-            key={o.key}
-            type="button"
-            aria-pressed={typeFilter === o.key}
-            onClick={() => setTypeFilter(o.key)}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${typeFilter === o.key ? o.on : 'bg-white border border-slate-100 text-slate-500 hover:border-amber-200'}`}
-          >
-            {o.label}
-          </button>
-        ))}
-      </div>
-
-      {/* 帳戶：可複選，互轉只要有一邊是這個帳戶就會出現 */}
-      {accountOptions.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Wallet className="w-4 h-4 text-slate-400 mr-1" />
-          {accountOptions.map(({ account, n, on }) => (
+        <div className="grid grid-cols-3 gap-2 lg:flex lg:shrink-0">
+          {triggers.map(t => (
             <button
-              key={account.id}
+              key={t.kind}
+              ref={el => { triggerRefs.current[t.kind] = el; }}
               type="button"
-              aria-pressed={on}
-              onClick={() => toggleAccount(account)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${on ? 'bg-sky-500 text-white shadow-sm' : 'bg-white border border-slate-100 text-slate-500 hover:border-sky-200'}`}
+              data-ledger-filter={t.kind}
+              aria-haspopup="dialog"
+              aria-expanded={openPanel === t.kind}
+              title={t.active ? `${PANEL_TITLE[t.kind]}：${t.label}` : undefined}
+              onClick={() => setOpenPanel(openPanel === t.kind ? null : t.kind)}
+              className={`h-11 min-w-0 px-2.5 sm:px-3 flex items-center gap-1.5 rounded-xl border text-xs sm:text-sm font-bold transition outline-none focus-visible:ring-2 focus-visible:ring-amber-300 lg:max-w-[11rem] ${t.active ? 'bg-amber-50 border-amber-300 text-amber-700' : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'}`}
             >
-              {account.name}<span className={`ml-1 text-[10px] ${on ? 'text-sky-100' : 'text-slate-300'}`}>{n}</span>
+              {/* 手機按鈕窄，選了東西之後把圖示讓給文字 */}
+              <span className={t.active ? 'hidden sm:inline' : ''}>{t.icon}</span>
+              <span className="truncate">{t.label}</span>
+              {!!t.extra && t.extra > 0 && <span className="shrink-0">+{t.extra}</span>}
+              <ChevronDown className={`w-4 h-4 shrink-0 ml-auto opacity-50 transition-transform ${openPanel === t.kind ? 'rotate-180' : ''}`} />
             </button>
           ))}
         </div>
-      )}
+      </div>
 
-      {/* 常用分類：一點就篩，不用打開樹狀清單 */}
-      {quickCategories.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Tag className="w-4 h-4 text-slate-400 mr-1" />
-          {quickCategories.map(([key, v]) => {
-            const on = selectedTagFilters.has(key);
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => toggleTagFilter(key)}
-                title={CATEGORY_LABELS[v.l1]}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${on ? 'bg-purple-500 text-white shadow-sm' : 'bg-white border border-slate-100 text-slate-500 hover:border-purple-200'}`}
-              >
-                {v.l2}<span className={`ml-1 text-[10px] ${on ? 'text-purple-100' : 'text-slate-300'}`}>{v.n}</span>
-              </button>
-            );
-          })}
+      {/* 第二排：收支類型＋結果統計 */}
+      <div className="flex flex-col lg:flex-row lg:items-center gap-x-4 gap-y-2">
+        <div className="grid grid-cols-4 p-1 bg-slate-100 rounded-xl lg:w-64 shrink-0">
+          {TYPE_OPTIONS.map(o => (
+            <button
+              key={o.key}
+              type="button"
+              aria-pressed={typeFilter === o.key}
+              onClick={() => setTypeFilter(o.key)}
+              className={`h-8 rounded-lg text-xs font-bold transition ${typeFilter === o.key ? `bg-white shadow-sm ${o.on}` : 'text-slate-500 hover:text-slate-700'}`}
+            >
+              {o.label}
+            </button>
+          ))}
         </div>
-      )}
+        {hasAnyFilter && (
+          <div className="flex items-center gap-3 flex-1 min-w-0">
+            <p className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs font-bold text-slate-500 tabular-nums">
+              <span>{summary.count} 筆</span>
+              {summary.expense > 0 && <span>支出 <span className="text-rose-500">${formatMoney(summary.expense)}</span></span>}
+              {summary.income > 0 && <span>收入 <span className="text-emerald-600">${formatMoney(summary.income)}</span></span>}
+              {summary.transferIn > 0 && <span>轉入 <span className="text-sky-600">${formatMoney(summary.transferIn)}</span></span>}
+              {summary.transferOut > 0 && <span>轉出 <span className="text-sky-600">${formatMoney(summary.transferOut)}</span></span>}
+            </p>
+            <button type="button" onClick={clearAll} className="ml-auto shrink-0 py-1 text-xs font-bold text-slate-400 hover:text-rose-500">清除全部</button>
+          </div>
+        )}
+      </div>
 
-      {showAllCategories && (
-        <div className="p-4 bg-white border border-amber-100 rounded-2xl animate-in slide-in-from-top-1 duration-150">
-          <TransactionFilterPanel transactions={transactions} selected={selectedTagFilters} onToggle={toggleTagFilter} onClear={clearTagFilters} />
-        </div>
-      )}
-
-      {/* 目前生效的篩選＋結果統計 */}
-      {hasAnyFilter && (
-        <div className="flex flex-wrap items-center gap-1.5 p-3 bg-amber-50/60 border border-amber-100 rounded-2xl">
-          {typeFilter !== 'all' && (
-            <span className="flex items-center gap-1 pl-2.5 pr-1 py-1 bg-slate-200 text-slate-600 rounded-lg text-xs font-bold">
-              <ArrowUpDown className="w-3 h-3" />只看{TYPE_OPTIONS.find(o => o.key === typeFilter)!.label}
-              <button type="button" onClick={() => setTypeFilter('all')} className="p-0.5 hover:text-rose-500"><X className="w-3 h-3" /></button>
-            </span>
-          )}
-          {[...selectedTagFilters].map(key => (
-            <span key={key} className="flex items-center gap-1 pl-2.5 pr-1 py-1 bg-purple-100 text-purple-600 rounded-lg text-xs font-bold">
-              <Tag className="w-3 h-3" />{describeCategoryKey(key)}
-              <button type="button" onClick={() => toggleTagFilter(key)} className="p-0.5 hover:text-rose-500"><X className="w-3 h-3" /></button>
+      {/* 從搜尋建議點出來的商家／品項：沒有對應的下拉鈕，用小標籤顯示 */}
+      {otherFilters.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {otherFilters.map(f => (
+            <span key={`${f.kind}-${f.value}`} className="flex items-center gap-1 pl-2.5 pr-1 py-1 bg-amber-50 border border-amber-200 text-amber-700 rounded-lg text-xs font-bold">
+              {SUGGESTION_ICON[f.kind]}{f.value}
+              <button type="button" aria-label={`移除 ${f.value}`} onClick={() => setFieldFilters(fieldFilters.filter(x => x !== f))} className="p-0.5 hover:text-rose-500"><X className="w-3 h-3" /></button>
             </span>
           ))}
-          {fieldFilters.map((f, i) => (
-            <span key={`${f.kind}-${f.value}`} className="flex items-center gap-1 pl-2.5 pr-1 py-1 bg-sky-100 text-sky-600 rounded-lg text-xs font-bold">
-              {SUGGESTION_ICON[f.kind]}{f.kind === 'account' ? f.label : f.value}
-              <button type="button" onClick={() => setFieldFilters(fieldFilters.filter((_, j) => j !== i))} className="p-0.5 hover:text-rose-500"><X className="w-3 h-3" /></button>
-            </span>
-          ))}
-          {range && (
-            <span className="flex items-center gap-1 pl-2.5 pr-1 py-1 bg-amber-100 text-amber-700 rounded-lg text-xs font-bold">
-              <CalendarDays className="w-3 h-3" />{range.start === range.end ? range.start : `${range.start.startsWith('0000') ? '…' : range.start} ～ ${range.end.startsWith('9999') ? '…' : range.end}`}
-              <button type="button" onClick={() => setDateFilter({ preset: 'all' })} className="p-0.5 hover:text-rose-500"><X className="w-3 h-3" /></button>
-            </span>
-          )}
-          <span className="text-xs text-slate-500 font-bold ml-1">
-            找到 {summary.count} 筆
-            {summary.expense > 0 && <>・支出 <span className="text-rose-500">${formatMoney(summary.expense)}</span></>}
-            {summary.income > 0 && <>・收入 <span className="text-emerald-500">${formatMoney(summary.income)}</span></>}
-            {summary.transferIn > 0 && <>・互轉進來 <span className="text-sky-500">${formatMoney(summary.transferIn)}</span></>}
-            {summary.transferOut > 0 && <>・互轉出去 <span className="text-sky-500">${formatMoney(summary.transferOut)}</span></>}
-          </span>
-          <button type="button" onClick={clearAll} className="ml-auto text-xs font-bold text-slate-400 hover:text-rose-500">清除全部</button>
         </div>
       )}
+      {panel}
     </div>
   );
 };
