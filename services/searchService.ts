@@ -10,12 +10,15 @@
 //   6. 帳戶名稱、付款通道、折扣名稱、套餐子品項也一起搜
 // 另外提供「打字時的建議」：商家／分類／細項／品項／帳戶，點了變成精確篩選標籤。
 
-import { Transaction, Account, CATEGORY_LABELS, L1Category, TransactionItem } from '../types';
+import { Transaction, Account, CATEGORY_LABELS, L1Category, TransactionItem, TransactionType } from '../types';
 
 export type FieldFilter =
   | { kind: 'merchant'; value: string }
   | { kind: 'item'; value: string }
   | { kind: 'account'; value: string; label: string };
+
+// 明細本的收支類型：全部／支出／收入／互轉（2026-12-13）
+export type TypeFilter = 'all' | TransactionType;
 
 export type DatePreset = 'all' | 'today' | 'week' | 'month' | 'last_month' | 'last30' | 'year' | 'day' | 'custom';
 
@@ -162,12 +165,33 @@ export const matchesQuery = (t: Transaction, q: ParsedQuery, haystack: string): 
 const itemHasName = (items: TransactionItem[] | undefined, name: string): boolean =>
   (items || []).some(it => it.name === name || itemHasName(it.subItems, name));
 
-export const matchesFieldFilters = (t: Transaction, filters: FieldFilter[]): boolean =>
-  filters.every(f => {
+const touchesAccount = (t: Transaction, accountId: string): boolean =>
+  t.accountId === accountId || t.fromAccountId === accountId || t.toAccountId === accountId;
+
+/** 商家／品項要全部符合；帳戶可以複選，符合其中一個就算（選兩個帳戶＝兩個帳戶的紀錄一起看） */
+export const matchesFieldFilters = (t: Transaction, filters: FieldFilter[]): boolean => {
+  const accountFilters = filters.filter(f => f.kind === 'account');
+  if (accountFilters.length > 0 && !accountFilters.some(f => touchesAccount(t, f.value))) return false;
+  return filters.every(f => {
     if (f.kind === 'merchant') return t.merchant === f.value;
     if (f.kind === 'item') return itemHasName(t.items, f.value);
-    return t.accountId === f.value || t.fromAccountId === f.value || t.toAccountId === f.value;
+    return true;
   });
+};
+
+/** 選了帳戶時，互轉進／互轉出這些帳戶的金額。兩邊都在選取範圍內的互轉，錢沒有離開，不算。 */
+export const sumAccountTransfers = (list: Transaction[], filters: FieldFilter[]): { transferIn: number; transferOut: number } => {
+  const ids = new Set(filters.filter(f => f.kind === 'account').map(f => f.value));
+  let transferIn = 0, transferOut = 0;
+  list.forEach(t => {
+    if (t.type !== 'transfer') return;
+    const from = !!t.fromAccountId && ids.has(t.fromAccountId);
+    const to = !!t.toAccountId && ids.has(t.toAccountId);
+    if (to && !from) transferIn += t.amount || 0;
+    if (from && !to) transferOut += t.amount || 0;
+  });
+  return { transferIn, transferOut };
+};
 
 export interface Suggestion {
   kind: 'merchant' | 'category' | 'tag' | 'item' | 'account';

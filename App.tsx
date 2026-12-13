@@ -19,7 +19,7 @@ import ActivityLogPage from './components/ActivityLogPage';
 import SettingsModal from './components/SettingsModal';
 import { matchesCategoryFilter } from './components/TransactionFilterPanel';
 import LedgerSearchBar from './components/LedgerSearchBar';
-import { parseQuery, buildHaystack, matchesQuery, matchesFieldFilters, resolveDateRange, FieldFilter, DateFilter } from './services/searchService';
+import { parseQuery, buildHaystack, matchesQuery, matchesFieldFilters, resolveDateRange, sumAccountTransfers, FieldFilter, TypeFilter, DateFilter } from './services/searchService';
 import { Transaction, Account, Budget, Alert, L1Category, CATEGORY_LABELS, TimeScope, WishlistItem, STANDARD_CATEGORIES, PenaltyConfig, SpecialTag, MerchantAlias, ReconcileStatus, ReconciledBankRow, BankStatementRow, SharedExpense, SharedExpenseParticipant, ActivityLogEntry, ActivityActionType, LongTermReserve, AiReport, AiReportContent } from './types';
 import { generateMonthlyPacingAlerts, getDateRange, findSimilarTransactions, calculateWishlistMetrics, formatMoney, getItemAmount } from './services/logicService';
 import { DEFAULT_PENALTY_CONFIG } from './config/financialRules';
@@ -296,6 +296,7 @@ const App: React.FC = () => {
   const [selectedTagFilters, setSelectedTagFilters] = useState<Set<string>>(new Set());
   // 明細本查找（2026-10-19重做）：點建議變成的精確篩選（商家/品項/帳戶）、日期範圍
   const [fieldFilters, setFieldFilters] = useState<FieldFilter[]>([]);
+  const [ledgerTypeFilter, setLedgerTypeFilter] = useState<TypeFilter>('all');
   const [ledgerDateFilter, setLedgerDateFilter] = useState<DateFilter>({ preset: 'all' });
   const [isAddMenuOpen, setIsAddMenuOpen] = useState(false);
   const addMenuRef = useRef<HTMLDivElement>(null);
@@ -380,6 +381,9 @@ const App: React.FC = () => {
           const q = parseQuery(searchTerm);
           result = result.filter(t => matchesQuery(t, q, buildHaystack(t, accounts)));
       }
+      if (ledgerTypeFilter !== 'all') {
+          result = result.filter(t => t.type === ledgerTypeFilter);
+      }
       if (fieldFilters.length > 0) {
           result = result.filter(t => matchesFieldFilters(t, fieldFilters));
       }
@@ -396,13 +400,14 @@ const App: React.FC = () => {
           const createdDiff = new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
           return createdDiff;
       });
-  }, [ledgerDateScoped, searchTerm, selectedTagFilters, fieldFilters, accounts]);
+  }, [ledgerDateScoped, searchTerm, selectedTagFilters, fieldFilters, ledgerTypeFilter, accounts]);
 
   const ledgerSummary = useMemo(() => ({
       count: processedTransactions.length,
       expense: processedTransactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + (t.amount || 0), 0),
       income: processedTransactions.filter(t => t.type === 'income').reduce((sum, t) => sum + (t.amount || 0), 0),
-  }), [processedTransactions]);
+      ...sumAccountTransfers(processedTransactions, fieldFilters),
+  }), [processedTransactions, fieldFilters]);
 
   const groupedDisplayItems = useMemo(() => {
       const groups: Record<string, Transaction[]> = {};
@@ -1241,6 +1246,8 @@ const App: React.FC = () => {
                    setFieldFilters={setFieldFilters}
                    dateFilter={ledgerDateFilter}
                    setDateFilter={setLedgerDateFilter}
+                   typeFilter={ledgerTypeFilter}
+                   setTypeFilter={setLedgerTypeFilter}
                    summary={ledgerSummary}
                  />
             </div>
@@ -1252,7 +1259,7 @@ const App: React.FC = () => {
                 <thead className="hidden lg:table-header-group bg-[#FFFBF5] text-xs uppercase font-bold text-slate-400 tracking-wider"><tr><th className="p-4 2xl:p-6">日期</th><th className="p-4 2xl:p-6 w-28 2xl:w-32">帳戶</th><th className="p-4 2xl:p-6">商家</th><th className="p-4 2xl:p-6 min-w-[170px] 2xl:min-w-[220px]">分類</th><th className="p-4 2xl:p-6 text-right">金額</th><th className="p-4 2xl:p-6 text-center no-print">操作</th></tr></thead>
                 <tbody className="block lg:table-row-group divide-y-0 lg:divide-y lg:divide-orange-50 space-y-3 lg:space-y-0 p-3 lg:p-0">
                   {processedTransactions.length === 0 ? (
-                    <tr className="block lg:table-row"><td colSpan={6} className="block lg:table-cell p-10 text-center text-slate-400 italic font-medium">喵~ 這裡空空的，快去記帳吧！</td></tr>
+                    <tr className="block lg:table-row"><td colSpan={6} className="block lg:table-cell p-10 text-center text-slate-400 italic font-medium">{transactions.length > 0 ? '喵~ 沒有符合篩選條件的紀錄' : '喵~ 這裡空空的，快去記帳吧！'}</td></tr>
                   ) : groupedDisplayItems.map(item => {
                     if (item.type === 'single') {
                       const t = item.data!;

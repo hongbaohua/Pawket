@@ -1,10 +1,10 @@
 // 罐罐明細本的查找列（2026-10-19重做，見 services/searchService.ts 的說明）：
 // 搜尋框＋打字建議、日期篩選、常用分類快速標籤、目前生效的篩選標籤、結果統計。
 import React, { useMemo, useRef, useState } from 'react';
-import { Search, X, Filter, CalendarDays, Store, Tag, ShoppingBag, Wallet, Hash } from 'lucide-react';
+import { Search, X, Filter, CalendarDays, Store, Tag, ShoppingBag, Wallet, Hash, ArrowUpDown } from 'lucide-react';
 import { Transaction, Account, CATEGORY_LABELS, L1Category } from '../types';
 import TransactionFilterPanel, { buildFilterKey } from './TransactionFilterPanel';
-import { FieldFilter, DateFilter, DatePreset, DATE_PRESET_LABELS, buildSuggestions, Suggestion, resolveDateRange } from '../services/searchService';
+import { FieldFilter, TypeFilter, DateFilter, DatePreset, DATE_PRESET_LABELS, buildSuggestions, Suggestion, resolveDateRange } from '../services/searchService';
 import { formatMoney } from '../services/logicService';
 
 interface Props {
@@ -20,8 +20,17 @@ interface Props {
   setFieldFilters: (f: FieldFilter[]) => void;
   dateFilter: DateFilter;
   setDateFilter: (f: DateFilter) => void;
-  summary: { count: number; expense: number; income: number };
+  typeFilter: TypeFilter;
+  setTypeFilter: (t: TypeFilter) => void;
+  summary: { count: number; expense: number; income: number; transferIn: number; transferOut: number };
 }
+
+const TYPE_OPTIONS: { key: TypeFilter; label: string; on: string }[] = [
+  { key: 'all', label: '全部', on: 'bg-slate-600 text-white shadow-sm' },
+  { key: 'expense', label: '支出', on: 'bg-rose-500 text-white shadow-sm' },
+  { key: 'income', label: '收入', on: 'bg-emerald-500 text-white shadow-sm' },
+  { key: 'transfer', label: '互轉', on: 'bg-sky-500 text-white shadow-sm' },
+];
 
 const PRESETS: DatePreset[] = ['all', 'today', 'week', 'month', 'last_month', 'last30', 'year', 'day', 'custom'];
 
@@ -50,7 +59,7 @@ const describeCategoryKey = (key: string) => {
 const LedgerSearchBar: React.FC<Props> = ({
   transactions, dateScopedTransactions, accounts, searchTerm, setSearchTerm,
   selectedTagFilters, toggleTagFilter, clearTagFilters, fieldFilters, setFieldFilters,
-  dateFilter, setDateFilter, summary,
+  dateFilter, setDateFilter, typeFilter, setTypeFilter, summary,
 }) => {
   const [focused, setFocused] = useState(false);
   const [showAllCategories, setShowAllCategories] = useState(false);
@@ -89,21 +98,40 @@ const LedgerSearchBar: React.FC<Props> = ({
     const counts = new Map<string, { l1: L1Category; l2: string; n: number }>();
     dateScopedTransactions.forEach(t => {
       if (t.type === 'transfer' || !t.category.l2) return;
+      if (typeFilter !== 'all' && t.type !== typeFilter) return;
       const key = buildFilterKey(t.category.l1, t.category.l2);
       const e = counts.get(key) || { l1: t.category.l1, l2: t.category.l2, n: 0 };
       e.n++; counts.set(key, e);
     });
     return [...counts.entries()].sort((a, b) => b[1].n - a[1].n).slice(0, 10);
-  }, [dateScopedTransactions]);
+  }, [dateScopedTransactions, typeFilter]);
+
+  // 帳戶按鈕：跟搜尋建議點出來的帳戶標籤是同一份篩選（fieldFilters），兩邊會同步亮起來。
+  // 筆數跟著日期和收支類型走；已封存的帳戶只有在範圍內有紀錄（或已經選起來）才列出來。
+  const accountOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    dateScopedTransactions.forEach(t => {
+      if (typeFilter !== 'all' && t.type !== typeFilter) return;
+      new Set([t.accountId, t.fromAccountId, t.toAccountId]).forEach(id => { if (id) counts.set(id, (counts.get(id) || 0) + 1); });
+    });
+    return accounts
+      .map(a => ({ account: a, n: counts.get(a.id) || 0, on: fieldFilters.some(f => f.kind === 'account' && f.value === a.id) }))
+      .filter(o => !o.account.isArchived || o.n > 0 || o.on);
+  }, [accounts, dateScopedTransactions, typeFilter, fieldFilters]);
+  const toggleAccount = (a: Account) => {
+    const rest = fieldFilters.filter(f => !(f.kind === 'account' && f.value === a.id));
+    setFieldFilters(rest.length < fieldFilters.length ? rest : [...fieldFilters, { kind: 'account', value: a.id, label: a.name }]);
+  };
 
   const range = resolveDateRange(dateFilter);
-  const hasAnyFilter = !!searchTerm.trim() || selectedTagFilters.size > 0 || fieldFilters.length > 0 || dateFilter.preset !== 'all';
+  const hasAnyFilter = !!searchTerm.trim() || selectedTagFilters.size > 0 || fieldFilters.length > 0 || dateFilter.preset !== 'all' || typeFilter !== 'all';
 
   const clearAll = () => {
     setSearchTerm('');
     clearTagFilters();
     setFieldFilters([]);
     setDateFilter({ preset: 'all' });
+    setTypeFilter('all');
   };
 
   return (
@@ -194,6 +222,40 @@ const LedgerSearchBar: React.FC<Props> = ({
         )}
       </div>
 
+      {/* 支出／收入／互轉 */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <ArrowUpDown className="w-4 h-4 text-slate-400 mr-1" />
+        {TYPE_OPTIONS.map(o => (
+          <button
+            key={o.key}
+            type="button"
+            aria-pressed={typeFilter === o.key}
+            onClick={() => setTypeFilter(o.key)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${typeFilter === o.key ? o.on : 'bg-white border border-slate-100 text-slate-500 hover:border-amber-200'}`}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
+
+      {/* 帳戶：可複選，互轉只要有一邊是這個帳戶就會出現 */}
+      {accountOptions.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Wallet className="w-4 h-4 text-slate-400 mr-1" />
+          {accountOptions.map(({ account, n, on }) => (
+            <button
+              key={account.id}
+              type="button"
+              aria-pressed={on}
+              onClick={() => toggleAccount(account)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${on ? 'bg-sky-500 text-white shadow-sm' : 'bg-white border border-slate-100 text-slate-500 hover:border-sky-200'}`}
+            >
+              {account.name}<span className={`ml-1 text-[10px] ${on ? 'text-sky-100' : 'text-slate-300'}`}>{n}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* 常用分類：一點就篩，不用打開樹狀清單 */}
       {quickCategories.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
@@ -224,6 +286,12 @@ const LedgerSearchBar: React.FC<Props> = ({
       {/* 目前生效的篩選＋結果統計 */}
       {hasAnyFilter && (
         <div className="flex flex-wrap items-center gap-1.5 p-3 bg-amber-50/60 border border-amber-100 rounded-2xl">
+          {typeFilter !== 'all' && (
+            <span className="flex items-center gap-1 pl-2.5 pr-1 py-1 bg-slate-200 text-slate-600 rounded-lg text-xs font-bold">
+              <ArrowUpDown className="w-3 h-3" />只看{TYPE_OPTIONS.find(o => o.key === typeFilter)!.label}
+              <button type="button" onClick={() => setTypeFilter('all')} className="p-0.5 hover:text-rose-500"><X className="w-3 h-3" /></button>
+            </span>
+          )}
           {[...selectedTagFilters].map(key => (
             <span key={key} className="flex items-center gap-1 pl-2.5 pr-1 py-1 bg-purple-100 text-purple-600 rounded-lg text-xs font-bold">
               <Tag className="w-3 h-3" />{describeCategoryKey(key)}
@@ -246,6 +314,8 @@ const LedgerSearchBar: React.FC<Props> = ({
             找到 {summary.count} 筆
             {summary.expense > 0 && <>・支出 <span className="text-rose-500">${formatMoney(summary.expense)}</span></>}
             {summary.income > 0 && <>・收入 <span className="text-emerald-500">${formatMoney(summary.income)}</span></>}
+            {summary.transferIn > 0 && <>・互轉進來 <span className="text-sky-500">${formatMoney(summary.transferIn)}</span></>}
+            {summary.transferOut > 0 && <>・互轉出去 <span className="text-sky-500">${formatMoney(summary.transferOut)}</span></>}
           </span>
           <button type="button" onClick={clearAll} className="ml-auto text-xs font-bold text-slate-400 hover:text-rose-500">清除全部</button>
         </div>
