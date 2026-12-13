@@ -12,7 +12,7 @@ import { Upload, Lock, Loader2, FileSearch, CheckCircle2, AlertTriangle, HelpCir
 import { Account, Transaction, BankStatementRow, ReconciledBankRow, MerchantAlias, ReconcileStatus, L1Category, STANDARD_CATEGORIES } from '../types';
 import { extractPdfText, looksLikeScannedPdf, looksLikeUndecodableCjkText, PdfPasswordRequiredError } from '../services/pdfTextExtractor';
 import { analyzeBankStatementRows, analyzeBankStatementRowsFromFile } from '../services/geminiService';
-import { reconcile, toReconciledRow, BankRowMatch, ReconcileResult } from '../services/reconciliationService';
+import { reconcile, toReconciledRow, groupSplitTransactions, BankRowMatch, ReconcileResult } from '../services/reconciliationService';
 import { guessAccountId, getPasswordRule } from '../services/accountGuessService';
 import { findMerchantAliasCandidates, applyHistoricalCategory } from '../services/logicService';
 import { RECONCILE_MAX_ESTIMATED_ROWS } from '../config/financialRules';
@@ -86,6 +86,11 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
   const activeAccounts = accounts.filter(a => !a.isArchived);
   const accountById = useMemo(() => new Map<string, Account>(accounts.map((a): [string, Account] => [a.id, a])), [accounts]);
   const txById = useMemo(() => new Map<string, Transaction>(transactions.map((t): [string, Transaction] => [t.id, t])), [transactions]);
+  // 分裝的交易：比對結果只指到代表的那一筆，顯示時要用整組總額，寫狀態時整組都要寫
+  const splitGroupById = useMemo(
+    () => new Map(groupSplitTransactions(transactions.filter(t => !t.deletedAt)).map((g): [string, typeof g] => [g.merged.id, g])),
+    [transactions]
+  );
   const isAccountReady = (a: Account) => a.postingDelayMin != null && a.postingDelayMax != null;
 
   const [files, setFiles] = useState<StatementFile[]>([]);
@@ -284,6 +289,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
     matchedIds.forEach(id => newStatus.set(id, 'matched'));
     // 只送真的有變化的，避免無意義的重複寫入
     onApplyReconcileStatuses([...newStatus]
+      .flatMap(([id, status]) => (splitGroupById.get(id)?.ids || [id]).map((x): [string, ReconcileStatus] => [x, status]))
       .filter(([id, status]) => txById.get(id)?.reconcileStatus !== status)
       .map(([transactionId, status]) => ({ transactionId, status })));
     onRememberRows(remember);
@@ -349,7 +355,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
     const pendingCount = result.manualUpdates.filter(u => u.status === 'pending_settlement').length;
     const missingOfficialTxs = result.manualUpdates
       .filter(u => u.status === 'missing_official')
-      .map(u => txById.get(u.transactionId))
+      .map(u => splitGroupById.get(u.transactionId)?.merged || txById.get(u.transactionId))
       .filter((t): t is Transaction => !!t);
     const showRaw = openRawAccountId === accountId;
 

@@ -58,6 +58,30 @@ const flowMatches = (t: Transaction, row: BankStatementRow, accountId: string): 
 const involvesAccount = (t: Transaction, accountId: string): boolean =>
   t.accountId === accountId || t.fromAccountId === accountId || t.toAccountId === accountId;
 
+// 分裝過的消費在Pawket是好幾筆子交易，銀行只印一筆總額，所以比對前先把同一組加總回一筆。
+// id用第一筆子交易的。組裡混到收入（例如其中一個品項歸在收入類）時，算付款淨額。
+const splitKey = (t: Transaction): string =>
+  t.isSplit && t.parentId ? [t.parentId, t.accountId, t.fromAccountId, t.toAccountId].join('|') : t.id;
+
+export const groupSplitTransactions = (transactions: Transaction[]): { merged: Transaction; ids: string[] }[] => {
+  const groups = new Map<string, Transaction[]>();
+  transactions.forEach(t => groups.set(splitKey(t), [...(groups.get(splitKey(t)) || []), t]));
+  return [...groups.values()].map(group => {
+    if (group.length === 1) return { merged: group[0], ids: [group[0].id] };
+    const net = group.reduce((sum, t) => sum + (t.type === 'income' ? -t.amount : t.amount), 0);
+    const statuses = group.map(t => t.reconcileStatus);
+    return {
+      ids: group.map(t => t.id),
+      merged: {
+        ...group[0],
+        amount: Math.round(Math.abs(net) * 100) / 100,
+        type: net < 0 ? 'income' : group.find(t => t.type !== 'income')?.type || 'income',
+        reconcileStatus: statuses.includes('matched') ? 'matched' : statuses.find(s => s),
+      },
+    };
+  });
+};
+
 // 同一列資料兩次辨識出來的文字可能差在全形/空白/標點，去掉這些再比
 const normalizeDescription = (s?: string): string =>
   (s || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
@@ -110,11 +134,15 @@ export const reconcile = (
   const statementStart = sortedRows[0].date;
   const statementEnd = sortedRows[sortedRows.length - 1].date;
 
-  const accountTransactions = allTransactions.filter(t => !t.deletedAt && involvesAccount(t, account.id));
-  const accountTxIds = new Set(accountTransactions.map(t => t.id));
+  const groups = groupSplitTransactions(allTransactions.filter(t => !t.deletedAt && involvesAccount(t, account.id)));
+  const accountTransactions = groups.map(g => g.merged);
+  // 記憶裡存的可能是分裝組裡的任何一筆，一律換成代表那一筆的id
+  const representativeId = new Map(groups.flatMap(g => g.ids.map((id): [string, string] => [id, g.merged.id])));
 
   // 記憶指到的那筆記帳如果被刪掉、或改到別的帳戶，這條記憶就不算數，銀行那列要重新比對
-  const memory = reconciledRows.filter(r => r.accountId === account.id && accountTxIds.has(r.transactionId));
+  const memory = reconciledRows
+    .filter(r => r.accountId === account.id && representativeId.has(r.transactionId))
+    .map(r => ({ ...r, transactionId: representativeId.get(r.transactionId)! }));
   const usedMemoryIds = new Set<string>();
   // 已經有銀行資料認領的記帳，不能再被另一列認領
   const usedIds = new Set<string>(memory.map(r => r.transactionId));
