@@ -15,7 +15,7 @@ const explainGeminiError = (error: any): { message: string; retryAfterSeconds?: 
   const raw = String(error?.message || '');
   const status = error?.status ?? Number(raw.match(/"code":\s*(\d+)/)?.[1]);
   if (status === 429) {
-    if (/PerDay/i.test(raw)) return { message: 'Google AI 今天的免費次數用完了，請明天再試', giveUp: true };
+    if (/PerDay/i.test(raw)) return { message: 'Google AI 今天的免費次數用完了，台灣時間下午 4 點（夏季 3 點）恢復後再重試', giveUp: true };
     const delay = raw.match(/"retryDelay":\s*"([\d.]+)s"/)?.[1] ?? raw.match(/retry in ([\d.]+)s/i)?.[1];
     return {
       message: 'Google AI 每分鐘的使用次數到上限了，請等 1 分鐘再重試',
@@ -286,18 +286,20 @@ export const analyzeBankStatementRows = async (extractedText: string, onRateLimi
   ], BANK_ROW_RESPONSE_SCHEMA, BANK_ROW_SYSTEM_INSTRUCTION, mapResponseToBankStatementRows, onRateLimitWait);
 };
 
-// 對帳模組用：紙本對帳單拍照、或掃描成沒有文字層的PDF，都沒辦法走上面文字抽取那條路，
-// 改用Gemini的多模態視覺能力直接讀檔案本身(圖片或PDF都可以直接當inlineData送出，
-// 跟舊版整頁圖片OCR的做法一樣)，但用同一套「不猜分類」的schema，維持對帳「只比對、
-// 不亂猜」的一貫設計，不會退化成猜分類就整批新增的舊行為。
-export const analyzeBankStatementRowsFromFile = async (dataUrl: string, onRateLimitWait?: OnRateLimitWait): Promise<BankStatementRow[]> => {
-  const mimeMatch = dataUrl.match(/^data:(.*?);base64,/);
-  const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
-  const cleanBase64 = dataUrl.replace(/^data:.*?;base64,/, '');
+// 對帳模組用：照片、掃描檔、文字層讀不出中文的PDF，走多模態視覺辨識。PDF要先由
+// pdfTextExtractor的renderPdfPages畫成圖片；同一份的所有頁面一次送出，只算一次AI次數。
+// 用同一套「不猜分類」的schema，維持對帳「只比對、不亂猜」的一貫設計。
+export const analyzeBankStatementRowsFromImages = async (images: string[], onRateLimitWait?: OnRateLimitWait): Promise<BankStatementRow[]> => {
+  const imageParts = images.map(image => ({
+    inlineData: {
+      mimeType: image.match(/^data:(.*?);base64,/)?.[1] || 'image/png',
+      data: image.replace(/^data:.*?;base64,/, ''),
+    }
+  }));
 
   return runExtraction([
-    { inlineData: { mimeType, data: cleanBase64 } },
-    { text: "Extract every row from this bank/postal statement (photo or scanned document) for reconciliation purposes — do not guess a category." }
+    ...imageParts,
+    { text: "These images are the pages, in order, of ONE bank/postal statement (photo or scanned document). Extract every row for reconciliation purposes — do not guess a category." }
   ], BANK_ROW_RESPONSE_SCHEMA, BANK_ROW_SYSTEM_INSTRUCTION, mapResponseToBankStatementRows, onRateLimitWait);
 };
 

@@ -10,8 +10,8 @@
 import React, { useState, useRef, useMemo } from 'react';
 import { Upload, Lock, Loader2, FileSearch, CheckCircle2, AlertTriangle, HelpCircle, Plus, Pencil, X, Copy, ChevronDown, ChevronUp } from 'lucide-react';
 import { Account, Transaction, BankStatementRow, ReconciledBankRow, MerchantAlias, ReconcileStatus, L1Category, STANDARD_CATEGORIES } from '../types';
-import { extractPdfText, looksLikeScannedPdf, looksLikeUndecodableCjkText, PdfPasswordRequiredError } from '../services/pdfTextExtractor';
-import { analyzeBankStatementRows, analyzeBankStatementRowsFromFile } from '../services/geminiService';
+import { extractPdfText, renderPdfPages, looksLikeScannedPdf, looksLikeUndecodableCjkText, PdfPasswordRequiredError } from '../services/pdfTextExtractor';
+import { analyzeBankStatementRows, analyzeBankStatementRowsFromImages } from '../services/geminiService';
 import { reconcile, toReconciledRow, groupSplitTransactions, BankRowMatch, ReconcileResult } from '../services/reconciliationService';
 import { guessAccountId, getPasswordRule } from '../services/accountGuessService';
 import { findMerchantAliasCandidates, applyHistoricalCategory } from '../services/logicService';
@@ -66,7 +66,8 @@ interface StatementFile {
   dataUrl: string;
   accountId: string;   // 空字串＝還沒選
   state: 'reading' | 'ready' | 'error';
-  text?: string;       // 電子PDF抽出來的文字；沒有值代表要走圖片辨識
+  text?: string;       // 電子PDF抽出來的文字
+  images?: string[];   // 照片，或文字讀不出來的PDF畫成的每頁圖片；跟text二選一
   error?: string;
 }
 
@@ -148,7 +149,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
         if (tried.has(pw)) continue;
         tried.add(pw);
         try {
-          return await extractPdfText(dataUrlToArrayBuffer(file.dataUrl), pw);
+          return { ...await extractPdfText(dataUrlToArrayBuffer(file.dataUrl), pw), password: pw };
         } catch (err) {
           if (!(err instanceof PdfPasswordRequiredError)) throw err;
         }
@@ -206,7 +207,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
     for (const file of fresh) {
       try {
         if (file.dataUrl.startsWith('data:image/')) {
-          updateFile(file.id, { state: 'ready', accountId: file.accountId || onlyAccountId });
+          updateFile(file.id, { state: 'ready', images: [file.dataUrl], accountId: file.accountId || onlyAccountId });
           continue;
         }
         const guessed = accountById.get(file.accountId);
@@ -222,6 +223,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
         updateFile(file.id, {
           state: 'ready',
           text: readable ? parsed.text : undefined,
+          images: readable ? undefined : await renderPdfPages(dataUrlToArrayBuffer(file.dataUrl), parsed.password),
           accountId: guessAccountId(activeAccounts, file.name, parsed.text) || onlyAccountId,
         });
       } catch (err: any) {
@@ -268,7 +270,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
           let rows = parsedRowsRef.current.get(file.id);
           if (!rows) {
             try {
-              rows = file.text ? await analyzeBankStatementRows(file.text, onWait) : await analyzeBankStatementRowsFromFile(file.dataUrl, onWait);
+              rows = file.text ? await analyzeBankStatementRows(file.text, onWait) : await analyzeBankStatementRowsFromImages(file.images || [], onWait);
               parsedRowsRef.current.set(file.id, rows);
             } catch (err: any) {
               // 這份失敗就先記著，同一家剩下的照樣讀完存起來，重試時只需要補讀失敗的

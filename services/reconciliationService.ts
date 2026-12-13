@@ -234,12 +234,16 @@ export const reconcile = (
   });
 
   const today = localToday();
+  // 月結單照入帳日切月份、列上印的卻是消費日，所以期初這幾天的消費有些在上一期。上一期對過的話，
+  // 那些都已經有紀錄；第一次對帳時沒有上一期可參考，就不對期初這段下「官方沒出現」的結論。
+  const hasEarlierStatement = memory.some(r => r.date < statementStart);
   const manualUpdates: ManualStatusUpdate[] = [];
   accountTransactions.forEach(t => {
     // 以前對到過的永遠不降級：它出現在之前那份對帳單上，這份沒有是正常的
     if (usedIds.has(t.id) || t.reconcileStatus === 'matched') return;
     if (t.date > statementEnd) return;
     const couldStillPost = daysBetween(t.date, statementEnd) < max || daysBetween(t.date, today) <= max;
+    if (!hasEarlierStatement && !t.reconcileStatus && daysBetween(statementStart, t.date) < max) return;
     if (t.date < statementStart) {
       // 比這份對帳單還早的記帳：可能在前一期的對帳單上，沒對過前一期就沒資格說它沒出現。
       // 例外是上次就在等入帳的——等到這期還是沒有，才是真的該檢查。

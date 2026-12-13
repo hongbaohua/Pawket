@@ -84,6 +84,26 @@ export const extractPdfText = async (data: ArrayBuffer, password?: string): Prom
   return { text, pageCount: doc.numPages, charCount };
 };
 
+// 把PDF每一頁畫成圖片，給「文字層讀不出來、要走圖片辨識」的PDF用（中信月結單、掃描檔）。
+// 不能直接把PDF原檔丟給AI：銀行寄的都有密碼，AI那邊打不開。在瀏覽器解密後畫成圖，
+// 密碼也不用離開這台電腦。
+const RENDER_WIDTH_PX = 1600;
+
+export const renderPdfPages = async (data: ArrayBuffer, password?: string): Promise<string[]> => {
+  const doc = await pdfjsLib.getDocument({ data, password, cMapUrl: '/cmaps/', cMapPacked: true }).promise;
+  const images: string[] = [];
+  for (let p = 1; p <= doc.numPages; p++) {
+    const page = await doc.getPage(p);
+    const viewport = page.getViewport({ scale: RENDER_WIDTH_PX / page.getViewport({ scale: 1 }).width });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    await page.render({ canvas, viewport }).promise;
+    images.push(canvas.toDataURL('image/jpeg', 0.85));
+  }
+  return images;
+};
+
 export const fileToArrayBuffer = (file: File): Promise<ArrayBuffer> =>
   new Promise((resolve, reject) => {
     const reader = new FileReader();
