@@ -43,9 +43,10 @@ export const guessAccountId = (accounts: Account[], fileName: string, text = '')
   return undefined;
 };
 
+export const isBankAccount = (account: Account, bank: string): boolean => keywordsOf(account).includes(normalize(bank));
+
 // 這個帳戶的對帳單密碼規則：自己設定過的優先，沒設定過就看銀行預設，都沒有就是「其他密碼」
 export const getPasswordRule = (account: Account, saved: Record<string, StatementPasswordRule>): StatementPasswordRule => {
   if (saved[account.id]) return saved[account.id];
-  const keywords = keywordsOf(account);
-  return DEFAULT_STATEMENT_PASSWORD_RULES.find(d => keywords.includes(normalize(d.bank)))?.rule || 'other';
+  return DEFAULT_STATEMENT_PASSWORD_RULES.find(d => isBankAccount(account, d.bank))?.rule || 'other';
 };

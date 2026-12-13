@@ -117,6 +117,7 @@ export interface BankStatementRow {
   rawDescription?: string; // 銀行原始顯示文字，月結單常見完全沒有商家描述
   last4?: string; // 卡號末四碼（選填）
   sourceFileId?: string; // 這次上傳的哪一個檔案（只在畫面上用，不存）
+  fromLedger?: boolean; // 來自帳戶完整流水帳（中信歷史明細）：每筆進出都有，日期是入帳日（只在畫面上用，不存）
 }
 
 // 已經對過帳的一列銀行資料＋它對到哪一筆記帳。下次上傳的對帳單重疊到同一列時，

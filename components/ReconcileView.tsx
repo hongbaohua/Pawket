@@ -12,7 +12,8 @@ import { Upload, Lock, Loader2, FileSearch, CheckCircle2, AlertTriangle, HelpCir
 import { Account, Transaction, BankStatementRow, ReconciledBankRow, MerchantAlias, ReconcileStatus, L1Category, STANDARD_CATEGORIES } from '../types';
 import { extractPdfText, renderPdfPages, looksLikeScannedPdf, looksLikeUndecodableCjkText, PdfPasswordRequiredError } from '../services/pdfTextExtractor';
 import { analyzeBankStatementRows, analyzeBankStatementRowsFromImages } from '../services/geminiService';
-import { reconcile, toReconciledRow, groupSplitTransactions, BankRowMatch, ReconcileResult } from '../services/reconciliationService';
+import { isCtbcHistory, parseCtbcHistory } from '../services/ctbcHistoryParser';
+import { reconcile, isCardOnlyStatement, toReconciledRow, groupSplitTransactions, BankRowMatch, ReconcileResult } from '../services/reconciliationService';
 import { guessAccountId, getPasswordRule } from '../services/accountGuessService';
 import { findMerchantAliasCandidates, applyHistoricalCategory } from '../services/logicService';
 import { RECONCILE_MAX_ESTIMATED_ROWS } from '../config/financialRules';
@@ -212,6 +213,12 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
         }
         const guessed = accountById.get(file.accountId);
         const parsed = await openPdf(file, guessed ? getPasswordRule(guessed, passwordRules) : 'id_full');
+        // 中信歷史明細格式固定，程式直接解析，不用AI、沒有筆數上限
+        if (isCtbcHistory(parsed.text)) {
+          parsedRowsRef.current.set(file.id, parseCtbcHistory(parsed.text));
+          updateFile(file.id, { state: 'ready', text: parsed.text, accountId: guessAccountId(activeAccounts, '中國信託') || onlyAccountId });
+          continue;
+        }
         // 掃描PDF沒有文字層；中信月結單這類字型解不出來的，日期/金額正常但中文整段消失。
         // 兩種都改走圖片辨識（見pdfTextExtractor.ts的說明）。
         const readable = !looksLikeScannedPdf(parsed) && !looksLikeUndecodableCjkText(parsed);
@@ -262,6 +269,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
         // 同一個帳戶的檔案要全部讀成功才比對，少一份就會把那份裡的交易誤判成官方沒出現
         const bankRows: BankStatementRow[] = [];
         const failures: string[] = [];
+        let readCount = 0;
         for (const file of files.filter(f => f.accountId === accountId)) {
           current += 1;
           const label = `正在讀第 ${current}／${total} 份（${account.name}）`;
@@ -279,10 +287,12 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
             }
           }
           // 每次比對都給新的id：id會被當成「已對帳紀錄」的key，改選帳戶重跑時不能沿用舊的
-          bankRows.push(...rows.map(r => ({ ...r, id: uuidv4(), sourceFileId: file.id })));
+          readCount += rows.length;
+          // 「新開戶 $0」這種沒有進出的列不用對
+          bankRows.push(...rows.filter(r => r.amount !== 0).map(r => ({ ...r, id: uuidv4(), sourceFileId: file.id })));
         }
         if (failures.length > 0) throw new Error(`${failures.join('；')}。${bankRows.length > 0 ? '其他已讀好的不會重讀。' : ''}`);
-        if (bankRows.length === 0) throw new Error('沒有讀到任何交易資料，請確認檔案內容');
+        if (readCount === 0) throw new Error('沒有讀到任何交易資料，請確認檔案內容');
         done.push({ accountId, result: reconcile(account, bankRows, transactions, reconciledRows) });
       } catch (err: any) {
         console.error('對帳解析失敗', err);
@@ -375,6 +385,7 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
       .map(u => splitGroupById.get(u.transactionId)?.merged || txById.get(u.transactionId))
       .filter((t): t is Transaction => !!t);
     const showRaw = openRawAccountId === accountId;
+    const cardOnly = isCardOnlyStatement(accountById.get(accountId)!, result.bankRowMatches.map(m => m.bankRow));
 
     return (
       <section key={accountId} className="p-4 md:p-6 border border-sky-100 rounded-[32px] space-y-5">
@@ -395,6 +406,10 @@ const ReconcileView: React.FC<ReconcileViewProps> = ({
         </div>
         {result.droppedOverlapCount > 0 && (
           <p className="text-xs text-slate-400">這幾份檔案的期間有重疊，重複的 {result.droppedOverlapCount} 筆只算一次。</p>
+        )}
+
+        {cardOnly && (
+          <p className="p-3 bg-sky-50 rounded-2xl text-xs font-bold text-sky-600">中信每月對帳單只印刷卡和網銀轉帳，轉入、儲值、街口、淘寶扣款都不會列，所以這次沒有核對這些。要一起核對，請改上傳網銀下載的「歷史明細」。</p>
         )}
 
         {/* 只給結果、不給依據等於要她盲目相信程式判斷，所以銀行原始資料要能逐筆攤開對照 */}

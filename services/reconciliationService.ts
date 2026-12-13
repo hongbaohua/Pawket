@@ -10,6 +10,7 @@
 //   3. 月底的消費要下一期才入帳 → 這期就被當成記錯。現在留在「等待入帳」，下一期再看。
 import { Account, Transaction, BankStatementRow, ReconciledBankRow } from '../types';
 import { RECONCILE_AMOUNT_TOLERANCE } from '../config/financialRules';
+import { isBankAccount } from './accountGuessService';
 
 export interface BankRowMatch {
   bankRow: BankStatementRow;
@@ -116,6 +117,12 @@ const dropOverlapBetweenFiles = (rows: BankStatementRow[]): BankStatementRow[] =
   });
 };
 
+// 中信每月電子對帳單只印「VISA卡消費」和「網銀轉帳」，轉入、儲值、街口/支付寶扣款、保費都不會列
+// （2026-12-13 核對原檔和歷史明細證實）。沒有歷史明細佐證時，只有刷卡的記帳有資格說「官方沒出現」。
+const CTBC_CARD_CHANNELS = ['VISA', 'LINE Pay'];
+export const isCardOnlyStatement = (account: Account, rows: BankStatementRow[]): boolean =>
+  isBankAccount(account, '中國信託') && rows.length > 0 && !rows.some(r => r.fromLedger);
+
 export const reconcile = (
   account: Account,
   bankRows: BankStatementRow[],
@@ -129,7 +136,11 @@ export const reconcile = (
 
   const min = account.postingDelayMin;
   const max = account.postingDelayMax;
-  const uniqueRows = dropOverlapBetweenFiles(bankRows);
+  // 同時有歷史明細和月結單時，明細期間內的月結單列全都已經在明細裡，留著只會重複
+  const ledgerDates = bankRows.filter(r => r.fromLedger).map(r => r.date).sort();
+  const coveredByLedger = (r: BankStatementRow) =>
+    !r.fromLedger && ledgerDates.length > 0 && r.date >= ledgerDates[0] && r.date <= ledgerDates[ledgerDates.length - 1];
+  const uniqueRows = dropOverlapBetweenFiles(bankRows.filter(r => !coveredByLedger(r)));
   const sortedRows = [...uniqueRows].sort((a, b) => a.date.localeCompare(b.date));
   const statementStart = sortedRows[0].date;
   const statementEnd = sortedRows[sortedRows.length - 1].date;
@@ -151,9 +162,9 @@ export const reconcile = (
 
   // 第零輪：認出之前就對過的列。一條記憶只能抵一列，所以同一天買兩次一樣的東西、上次只對過
   // 一次時，第二次還是會被拿出來比。先認描述完全一樣的，再認描述相容的。
-  const recognize = (sameDescription: (a?: string, b?: string) => boolean) => {
+  const recognize = (sameDescription: (a?: string, b?: string) => boolean, includeLedger: boolean) => {
     bankRowMatches.forEach((m, idx) => {
-      if (m.status !== 'missing_manual') return;
+      if (m.status !== 'missing_manual' || (m.bankRow.fromLedger && !includeLedger)) return;
       const hit = memory.find(r =>
         !usedMemoryIds.has(r.id) && r.date === m.bankRow.date && sameMoney(r, m.bankRow) &&
         sameDescription(r.rawDescription, m.bankRow.rawDescription));
@@ -162,10 +173,29 @@ export const reconcile = (
       bankRowMatches[idx] = { bankRow: m.bankRow, status: 'already', matchedTransactionId: hit.transactionId };
     });
   };
-  recognize((a, b) => normalizeDescription(a) === normalizeDescription(b));
-  recognize(descriptionsCompatible);
+  recognize((a, b) => normalizeDescription(a) === normalizeDescription(b), true);
+  recognize(descriptionsCompatible, false);
 
-  // 找出還沒被認領、方向/金額/日期都對得上的記帳，日期差最小的優先
+  // 歷史明細印入帳日，之前對過的月結單記的是消費日，所以同一筆差幾天是正常的。明細一筆不漏，
+  // 可以照先後順序一對一認回來；記憶裡的先後順序用最早的優先，跟銀行入帳順序一致。
+  const recognizeLedger = (minGap: number, sameDescription: (a?: string, b?: string) => boolean) => {
+    const oldestFirst = [...memory].sort((a, b) => a.date.localeCompare(b.date));
+    bankRowMatches.forEach((m, idx) => {
+      if (m.status !== 'missing_manual' || !m.bankRow.fromLedger) return;
+      const hit = oldestFirst.find(r => {
+        const gap = daysBetween(r.date, m.bankRow.date);
+        return !usedMemoryIds.has(r.id) && gap >= minGap && gap <= max && sameMoney(r, m.bankRow) &&
+          sameDescription(r.rawDescription, m.bankRow.rawDescription);
+      });
+      if (!hit) return;
+      usedMemoryIds.add(hit.id);
+      bankRowMatches[idx] = { bankRow: m.bankRow, status: 'already', matchedTransactionId: hit.transactionId };
+    });
+  };
+  recognizeLedger(min, descriptionsCompatible);
+
+  // 找出還沒被認領、方向/金額/日期都對得上的記帳。金額最接近的優先（容許誤差內可能有 $199 和 $200
+  // 兩筆同時符合），再看日期差
   const findTransaction = (row: BankStatementRow, amount: number): Transaction | undefined =>
     accountTransactions
       .filter(t => {
@@ -174,7 +204,8 @@ export const reconcile = (
         const delta = daysBetween(t.date, row.date);
         return delta >= min && delta <= max;
       })
-      .sort((a, b) => Math.abs(daysBetween(a.date, row.date)) - Math.abs(daysBetween(b.date, row.date)))[0];
+      .sort((a, b) => Math.abs(a.amount - amount) - Math.abs(b.amount - amount)
+        || Math.abs(daysBetween(a.date, row.date)) - Math.abs(daysBetween(b.date, row.date)))[0];
 
   // 第一輪：一列銀行資料對一筆記帳
   bankRowMatches.forEach((m, idx) => {
@@ -205,6 +236,10 @@ export const reconcile = (
       break;
     }
   }
+
+  // 剩下的明細列如果還有同金額、沒被認回來的記憶，就是同一筆：AI讀圖偶爾認錯字，網銀轉帳遇假日
+  // 月結單的日期也會晚幾天。明細是完整的，那條記憶一定在裡面，不會蓋掉真的漏記。
+  recognizeLedger(-max, () => true);
 
   // 第三輪：還是找不到對應記帳的，看看是不是「同一筆，只是兩份對帳單印的日期或描述不一樣」
   // (例如一份印消費日、一份印入帳日)。不自動當成同一筆，列出來讓人確認，避免真的漏記被藏起來。
@@ -237,11 +272,13 @@ export const reconcile = (
   // 月結單照入帳日切月份、列上印的卻是消費日，所以期初這幾天的消費有些在上一期。上一期對過的話，
   // 那些都已經有紀錄；第一次對帳時沒有上一期可參考，就不對期初這段下「官方沒出現」的結論。
   const hasEarlierStatement = memory.some(r => r.date < statementStart);
+  const cardOnly = isCardOnlyStatement(account, sortedRows);
   const manualUpdates: ManualStatusUpdate[] = [];
   accountTransactions.forEach(t => {
     // 以前對到過的永遠不降級：它出現在之前那份對帳單上，這份沒有是正常的
     if (usedIds.has(t.id) || t.reconcileStatus === 'matched') return;
     if (t.date > statementEnd) return;
+    if (cardOnly && !(t.type === 'expense' && CTBC_CARD_CHANNELS.includes(t.paymentChannel || ''))) return;
     const couldStillPost = daysBetween(t.date, statementEnd) < max || daysBetween(t.date, today) <= max;
     if (!hasEarlierStatement && !t.reconcileStatus && daysBetween(statementStart, t.date) < max) return;
     if (t.date < statementStart) {
