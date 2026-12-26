@@ -1313,7 +1313,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                         onClick={() => { setSufengdaOpen(v => !v); setSufengdaApplied(false); }}
                         className={`w-full text-xs font-bold px-3 py-2 rounded-xl transition ${sufengdaOpen ? 'bg-violet-100 text-violet-600' : 'bg-violet-50 text-violet-500 hover:bg-violet-100'}`}
                       >
-                        {sufengdaOpen ? '收合速風達代購計算' : '🧮 速風達代購計算：填人民幣＋匯率，自動算代購/街口手續費'}
+                        {sufengdaOpen ? '收合速風達代購計算' : '🧮 速風達代購計算：填人民幣＋匯率，自動算手續費'}
                       </button>
                       {sufengdaOpen && (
                         <SufengdaCalculator initialItems={items} onApply={applySufengda} onClose={() => setSufengdaOpen(false)} />

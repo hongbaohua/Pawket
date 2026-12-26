@@ -1,12 +1,12 @@
 // 速風達代購計算面板（2026-09-17新增，Ivy反應每次代購都不知道品項/手續費要怎麼填）。
-// 填人民幣金額＋匯率，按「套用」一次寫好品項（商品／代購手續費／街口支付手續費）；
+// 填人民幣金額＋匯率，按「套用」一次寫好品項（商品／代購手續費／街口支付手續費，後者只有用街口支付才有）；
 // 用代購錢包餘額付的話再填銀行實扣金額，差額自動變成「代購錢包餘額折抵」折扣。
 // 算法與驗證見 services/sufengdaCalc.ts。
 import React, { useMemo, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { TransactionItem } from '../types';
 import {
-  calcSufengda, parseRmbNote,
+  calcSufengda, parseRmbNote, SufengdaPayMethod,
   SUFENGDA_PROXY_FEE_NAME, SUFENGDA_PAYMENT_FEE_NAME,
 } from '../services/sufengdaCalc';
 
@@ -33,12 +33,15 @@ export const SufengdaCalculator: React.FC<Props> = ({ initialItems, onApply, onC
     const names = initialItems.map(it => it.name);
     // 已經有街口手續費、卻沒有代購手續費 → 之前是集運運費這類不收代購費的
     const withProxyFee = !(names.includes(SUFENGDA_PAYMENT_FEE_NAME) && !names.includes(SUFENGDA_PROXY_FEE_NAME));
-    return { rows: rows.length ? rows : [{ name: '', rmb: '', qty: '1' }], rate, withProxyFee };
+    // 有代購手續費、卻完全沒有街口手續費 → 之前是用銀行轉帳付的
+    const payMethod: SufengdaPayMethod = names.includes(SUFENGDA_PROXY_FEE_NAME) && !names.some(n => n.includes('街口')) ? 'bank' : 'jkopay';
+    return { rows: rows.length ? rows : [{ name: '', rmb: '', qty: '1' }], rate, withProxyFee, payMethod };
   }, [initialItems]);
 
   const [rows, setRows] = useState<Row[]>(initial.rows);
   const [rate, setRate] = useState(initial.rate);
   const [withProxyFee, setWithProxyFee] = useState(initial.withProxyFee);
+  const [payMethod, setPayMethod] = useState<SufengdaPayMethod>(initial.payMethod);
   const [payMode, setPayMode] = useState<'direct' | 'wallet'>('direct');
   const [actualTwd, setActualTwd] = useState('');
 
@@ -48,7 +51,8 @@ export const SufengdaCalculator: React.FC<Props> = ({ initialItems, onApply, onC
     rows.map(r => ({ name: r.name.trim() || '代購商品', rmb: parseFloat(r.rmb) || 0, quantity: parseFloat(r.qty) || 1 })),
     parseFloat(rate),
     withProxyFee,
-  ), [rows, rate, withProxyFee]);
+    payMethod,
+  ), [rows, rate, withProxyFee, payMethod]);
 
   const actualNum = parseFloat(actualTwd);
   const walletDiscount = result && payMode === 'wallet' && !isNaN(actualNum) ? result.total - actualNum : null;
@@ -74,7 +78,7 @@ export const SufengdaCalculator: React.FC<Props> = ({ initialItems, onApply, onC
   return (
     <div className="p-3 bg-violet-50/50 border border-violet-100 rounded-xl space-y-3 animate-in slide-in-from-top-1">
       <p className="text-[10px] text-violet-600">
-        速風達算法：商品人民幣（含中國境內運費）× 1.02 代購手續費 × 匯率 × 1.02 街口支付手續費，四捨五入到整數台幣。
+        速風達算法：商品人民幣（含中國境內運費）× 1.02 代購手續費 × 匯率，用街口支付再 × 1.02 街口支付手續費，算到整數台幣。
         填好按「套用」，會取代目前的購物清單。
       </p>
 
@@ -111,7 +115,18 @@ export const SufengdaCalculator: React.FC<Props> = ({ initialItems, onApply, onC
       </div>
 
       <div className="space-y-2">
-        <label className="text-[9px] font-bold text-violet-600 uppercase block">這次怎麼付</label>
+        <label className="text-[9px] font-bold text-violet-600 uppercase block">這次用什麼付款／儲值</label>
+        <div className="flex bg-white border border-violet-200 rounded-lg overflow-hidden">
+          {([['jkopay', '街口支付（手續費 2%）'], ['bank', '銀行轉帳']] as const).map(([method, label]) => (
+            <button key={method} type="button" onClick={() => setPayMethod(method)} className={`flex-1 px-2 py-2 text-xs font-bold transition ${payMethod === method ? 'bg-violet-500 text-white' : 'text-slate-400 hover:bg-violet-50'}`}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <label className="text-[9px] font-bold text-violet-600 uppercase block">有沒有用到代購錢包餘額</label>
         <div className="flex bg-white border border-violet-200 rounded-lg overflow-hidden">
           {([['direct', '當下直接付款'], ['wallet', '用代購錢包餘額']] as const).map(([mode, label]) => (
             <button key={mode} type="button" onClick={() => setPayMode(mode)} className={`flex-1 px-2 py-2 text-xs font-bold transition ${payMode === mode ? 'bg-violet-500 text-white' : 'text-slate-400 hover:bg-violet-50'}`}>
@@ -123,7 +138,7 @@ export const SufengdaCalculator: React.FC<Props> = ({ initialItems, onApply, onC
           <div className="min-w-0">
             <label className="text-[9px] font-bold text-violet-600 uppercase block mb-1">銀行實際扣款（台幣）</label>
             <input type="number" value={actualTwd} onChange={e => setActualTwd(e.target.value)} onFocus={e => e.target.select()} placeholder="例如：773" className={inputCls} />
-            <p className="text-[10px] text-violet-400 mt-1">品項一樣照直接付款拆，跟實扣的差額記成折扣「代購錢包餘額折抵」，實付金額就會等於銀行扣款。</p>
+            <p className="text-[10px] text-violet-400 mt-1">只填這次從銀行扣的錢（例如補儲值的金額）。跟應付總額的差額記成折扣「代購錢包餘額折抵」，實付金額就會等於銀行扣款。</p>
           </div>
         )}
       </div>
@@ -140,7 +155,7 @@ export const SufengdaCalculator: React.FC<Props> = ({ initialItems, onApply, onC
             </div>
           ))}
           <div className="flex justify-between text-xs font-bold text-violet-600 pt-1 border-t border-violet-100">
-            <span>{payMode === 'wallet' ? '直接付款應付（原始金額）' : '合計（應等於銀行扣款）'}</span>
+            <span>{payMode === 'wallet' ? '應付總額（原始金額）' : '合計（應等於銀行扣款）'}</span>
             <span>${result.total}</span>
           </div>
           {payMode === 'wallet' && walletDiscount !== null && walletDiscount >= 0 && (
@@ -150,7 +165,7 @@ export const SufengdaCalculator: React.FC<Props> = ({ initialItems, onApply, onC
             </>
           )}
           {payMode === 'wallet' && walletDiscount !== null && walletDiscount < 0 && (
-            <p className="text-[10px] font-bold text-rose-500">實扣比直接付款算出來的還多，請再確認人民幣金額或匯率。</p>
+            <p className="text-[10px] font-bold text-rose-500">實扣比應付總額還多，請再確認人民幣金額或匯率。</p>
           )}
         </div>
       )}
