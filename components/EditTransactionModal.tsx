@@ -72,6 +72,9 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
 
   // 金額拆分（原始金額／折扣明細／實付金額）：預設收合，展開後實付金額改成自動計算
   const [showBreakdown, setShowBreakdown] = useState(!!transaction.discounts && transaction.discounts.length > 0);
+  // showBreakdown＝這筆有沒有在用折扣（影響計算與存檔）；breakdownOpen＝那一區有沒有展開（只影響畫面）。
+  // 2026-12-26以前兩者是同一個狀態，按「收合金額拆分」再存檔會把折扣整個刪掉，所以拆開。
+  const [breakdownOpen, setBreakdownOpen] = useState(showBreakdown);
   const [grossAmount, setGrossAmount] = useState<number>(transaction.grossAmount ?? transaction.amount);
   const [discounts, setDiscounts] = useState<Discount[]>(transaction.discounts || []);
 
@@ -308,6 +311,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
       // 合計變動時的通用自動代入effect處理(見itemsSubtotal那個useEffect)，這裡
       // 只要負責把showBreakdown打開就好，不用自己重算一次。
       setShowBreakdown(true);
+      setBreakdownOpen(true);
     }
     setReceiptResult(null);
     setReceiptPendingAction(null);
@@ -502,6 +506,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
     setDiscounts(nextDiscounts);
     if (showBreakdown || nextDiscounts.length > 0) {
       setShowBreakdown(true);
+      setBreakdownOpen(true);
       setGrossAmount(total); // 實付金額由「原始金額－折扣」那個effect自動算
     } else {
       setAmount(total);
@@ -1642,15 +1647,29 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (!showBreakdown) setGrossAmount(itemsSubtotal > 0 ? parseFloat(itemsSubtotal.toFixed(2)) : amount);
-                  setShowBreakdown(!showBreakdown);
+                  if (!showBreakdown) {
+                    setGrossAmount(itemsSubtotal > 0 ? parseFloat(itemsSubtotal.toFixed(2)) : amount);
+                    setShowBreakdown(true);
+                    setBreakdownOpen(true);
+                  } else if (!breakdownOpen) {
+                    setBreakdownOpen(true);
+                  } else {
+                    // 有填折扣：只收起畫面，折扣照樣算、照樣存；一筆都沒填：回到一般模式，實付金額可以直接改
+                    setBreakdownOpen(false);
+                    if (!discounts.some(d => d.label.trim() || d.amount)) setShowBreakdown(false);
+                  }
                 }}
                 className="text-xs font-bold text-amber-500 hover:text-amber-600 flex items-center gap-1 ml-1"
               >
                 <Receipt className="w-3.5 h-3.5" />
-                {showBreakdown ? '收合金額拆分' : '有折扣？填寫原始金額／折扣明細'}
+                {!showBreakdown ? '有折扣？填寫原始金額／折扣明細' : breakdownOpen ? '收合金額拆分' : '展開金額拆分'}
               </button>
-              {showBreakdown && (
+              {showBreakdown && !breakdownOpen && (
+                <p className="mt-1.5 ml-1 text-[11px] font-bold text-slate-400">
+                  原始 ${formatMoney(grossAmount || 0)} − 折扣 ${formatMoney(discounts.reduce((sum, d) => sum + (d.amount || 0), 0))}（要改實付金額請展開）
+                </p>
+              )}
+              {showBreakdown && breakdownOpen && (
                 <div className="mt-3 p-4 bg-white rounded-2xl border border-slate-100 space-y-3 animate-in slide-in-from-top-2">
                   <div>
                     <label className="text-[10px] font-bold text-slate-400 uppercase mb-1 block">原始金額（折扣前，可以直接打算式）</label>
