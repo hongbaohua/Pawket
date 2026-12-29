@@ -1,34 +1,29 @@
 // 共同支出／代墊分帳（規格書階段7第一批可用切片）：跟SplitModal(把一筆錢拆進不同
 // 預算分類)是完全不同的概念——這裡記錄「這筆錢部分是幫別人代墊，之後要跟對方收/付清」。
 // 刻意不調整任何花費統計/預算邏輯（Ivy 2026-07-27確認），純粹當追蹤用的帳本。
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { X, Plus, Trash2, Users, Check, Link2 } from 'lucide-react';
 import { Transaction, Account, SharedExpense, SharedExpenseParticipant } from '../types';
 import { v4 as uuidv4 } from 'uuid';
-import { SETTLE_METHODS, buildSettlementTransaction } from '../services/logicService';
+import { SettlementOverrides, SettlementSource, resolveSettlement, buildSettlementTransactions, settledFields, describeContent, getLinkedSettlementIds } from '../services/advanceService';
+import SettlementFields from './SettlementFields';
 
 interface SharedExpenseModalProps {
   transaction: Transaction;
   existing?: SharedExpense;
   accounts: Account[];
   allTransactions: Transaction[];
+  sharedExpenses: SharedExpense[];
   onClose: () => void;
   onSave: (expense: SharedExpense, additionalSettlements: Transaction[]) => void;
 }
 
-// 標記已結清時，這筆還款/付款要怎麼處理：完全不管(可能還沒真的收到/付出，
-// 或不想追蹤這筆現金流動)／順便自動產生一筆新交易／連結到已經記過帳的那筆
-// （2026-08-04新增最後這個選項——Ivy自己已經先手動記過還款，標記已結清時
-// 卻只能「再記一筆(會重複算)」或「完全沒地方連結」，中間缺這一塊）。
-type SettleAction = 'none' | 'record_new' | 'link_existing';
-
 interface ParticipantDraft extends SharedExpenseParticipant {
   wasSettledBefore: boolean; // 進來這個畫面之前就已經結清了，用來判斷這次存檔要不要順便產生結算交易
-  settleAction: SettleAction;
-  settlementAccountId: string;
+  settlement: SettlementOverrides;
 }
 
-const SharedExpenseModal: React.FC<SharedExpenseModalProps> = ({ transaction, existing, accounts, allTransactions, onClose, onSave }) => {
+const SharedExpenseModal: React.FC<SharedExpenseModalProps> = ({ transaction, existing, accounts, allTransactions, sharedExpenses, onClose, onSave }) => {
   const [totalAmount, setTotalAmount] = useState<number>(existing?.totalAmount ?? transaction.amount);
   const [myShare, setMyShare] = useState<number>(existing?.myShare ?? transaction.amount);
   // 2026-08-21：第一次設定(還沒有existing)時，如果交易本身的「特殊性質」已經填過
@@ -39,8 +34,7 @@ const SharedExpenseModal: React.FC<SharedExpenseModalProps> = ({ transaction, ex
       ? existing.participants.map(p => ({
           ...p,
           wasSettledBefore: p.settled,
-          settleAction: 'none',
-          settlementAccountId: accounts.find(a => !a.isArchived)?.id || '',
+          settlement: { action: 'none' },
         }))
       : transaction.specialTag?.counterparty
         ? [{
@@ -53,8 +47,7 @@ const SharedExpenseModal: React.FC<SharedExpenseModalProps> = ({ transaction, ex
             direction: transaction.specialTag.type === 'proxy_purchase' ? 'i_owe_them' : 'they_owe_me',
             settled: false,
             wasSettledBefore: false,
-            settleAction: 'none',
-            settlementAccountId: accounts.find(a => !a.isArchived)?.id || '',
+            settlement: { action: 'none' },
           }]
         : []
   );
@@ -69,8 +62,7 @@ const SharedExpenseModal: React.FC<SharedExpenseModalProps> = ({ transaction, ex
       direction: 'they_owe_me',
       settled: false,
       wasSettledBefore: false,
-      settleAction: 'none',
-      settlementAccountId: accounts.find(a => !a.isArchived)?.id || '',
+      settlement: { action: 'none' },
     }]);
   };
 
@@ -80,34 +72,42 @@ const SharedExpenseModal: React.FC<SharedExpenseModalProps> = ({ transaction, ex
     setParticipants(prev => prev.map(p => p.id === id ? { ...p, ...patch } : p));
   };
 
+  const linkedIds = useMemo(() => getLinkedSettlementIds(sharedExpenses), [sharedExpenses]);
+  const sourceOf = (p: SharedExpenseParticipant): SettlementSource => ({
+    key: p.id,
+    name: p.name.trim() || '對方',
+    amount: p.owedAmount,
+    direction: p.direction,
+    tagType: transaction.specialTag?.type,
+    tagNote: transaction.specialTag?.note,
+    date: transaction.date,
+    merchant: transaction.merchant,
+    content: describeContent(transaction.merchant, transaction.items),
+  });
+
   const handleSave = () => {
     // 2026-08-13：編輯既有分帳記錄(不是第一次設定)存檔前要二次確認。
     if (existing && !window.confirm('確定要儲存對這筆分帳明細的修改嗎？')) return;
+    // 只有「這次才剛標成已結清」的才產生結清紀錄，重開這個畫面再存一次不會重複記
+    const additionalSettlements: Transaction[] = [];
+    const saved = participants.filter(p => p.name.trim()).map((participant): SharedExpenseParticipant => {
+      const { wasSettledBefore, settlement, id, name, owedAmount, direction, settled, settleMethod, settledDate, settledTransactionId } = participant;
+      const p: SharedExpenseParticipant = { id, name, owedAmount, direction, settled, settleMethod, settledDate, settledTransactionId };
+      if (!p.settled) return { ...p, settleMethod: undefined, settledDate: undefined, settledTransactionId: undefined };
+      if (wasSettledBefore) return p;
+      const sources = [sourceOf(p)];
+      const draft = resolveSettlement(sources, settlement, allTransactions, accounts);
+      const built = buildSettlementTransactions(sources, draft);
+      additionalSettlements.push(...built.transactions);
+      return { ...p, ...settledFields(draft, built.idByKey[p.id], allTransactions) };
+    });
     const expense: SharedExpense = {
       id: existing?.id || uuidv4(),
       transactionId: transaction.id,
       totalAmount,
       myShare,
-      participants: participants
-        .filter(p => p.name.trim())
-        .map(({ wasSettledBefore, settleAction, settlementAccountId, ...p }) => p),
+      participants: saved,
     };
-
-    // 只有「這次才剛標成已結清」且選了「順便記一筆新交易」的參與者才產生結算交易，
-    // 避免重新打開這個畫面再存一次時，已經結清過的舊資料又被重複記一筆；選「連結到
-    // 已經記過的交易」的話settledTransactionId已經在updateParticipant時寫進participant了，
-    // 不需要另外產生交易。
-    const additionalSettlements: Transaction[] = participants
-      .filter(p => p.settled && !p.wasSettledBefore && p.settleAction === 'record_new' && p.name.trim())
-      .map(p => buildSettlementTransaction({
-        name: p.name,
-        amount: p.owedAmount,
-        direction: p.direction,
-        settleMethod: p.settleMethod,
-        accountId: p.settlementAccountId,
-        date: p.settledDate,
-        sourceTagType: transaction.specialTag?.type,
-      }));
 
     onSave(expense, additionalSettlements);
   };
@@ -188,75 +188,15 @@ const SharedExpenseModal: React.FC<SharedExpenseModalProps> = ({ transaction, ex
                   <input
                     type="checkbox"
                     checked={p.settled}
-                    onChange={e => updateParticipant(p.id, {
-                      settled: e.target.checked,
-                      // 剛勾起來的話預設今天結清，已經結清過的(wasSettledBefore)維持原本的settledDate不動
-                      settledDate: e.target.checked && !p.wasSettledBefore ? new Date().toISOString().split('T')[0] : p.settledDate,
-                    })}
+                    onChange={e => updateParticipant(p.id, { settled: e.target.checked })}
                     className="w-4 h-4 accent-purple-500"
                   />
                   已結清
                 </label>
 
                 {p.settled && !p.wasSettledBefore && (
-                  <div className="pl-6 space-y-2 animate-in slide-in-from-top-1 border-l-2 border-purple-100">
-                    <div className="flex flex-wrap gap-1.5">
-                      {SETTLE_METHODS.map(m => (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => updateParticipant(p.id, { settleMethod: m })}
-                          className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition-all ${p.settleMethod === m ? 'bg-purple-500 text-white border-purple-500' : 'bg-white text-slate-500 border-slate-200 hover:border-purple-200'}`}
-                        >
-                          {m}
-                        </button>
-                      ))}
-                    </div>
-                    {/* 2026-08-04新增：這筆還款/付款要不要順便記一筆新交易，還是已經
-                        另外記過帳了、只要連結過去就好，避免同一筆錢被算兩次 */}
-                    <div className="space-y-1">
-                      {([
-                        { key: 'none', label: '不用，只標記已結清' },
-                        { key: 'record_new', label: `順便記一筆${p.direction === 'they_owe_me' ? '收到這筆錢' : '付出這筆錢'}的交易` },
-                        { key: 'link_existing', label: '已經記過帳了，連結到那筆交易' },
-                      ] as const).map(opt => (
-                        <label key={opt.key} className="flex items-center gap-2 text-[11px] font-bold text-slate-500 cursor-pointer">
-                          <input
-                            type="radio"
-                            name={`settle-action-${p.id}`}
-                            checked={p.settleAction === opt.key}
-                            onChange={() => updateParticipant(p.id, { settleAction: opt.key })}
-                            className="w-3.5 h-3.5 accent-purple-500"
-                          />
-                          {opt.label}
-                        </label>
-                      ))}
-                    </div>
-                    {p.settleAction === 'record_new' && (
-                      <select
-                        value={p.settlementAccountId}
-                        onChange={e => updateParticipant(p.id, { settlementAccountId: e.target.value })}
-                        className="w-full p-2 bg-white border border-slate-200 rounded-lg text-xs font-bold outline-none"
-                      >
-                        {accounts.filter(a => !a.isArchived).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-                      </select>
-                    )}
-                    {p.settleAction === 'link_existing' && (
-                      <select
-                        value={p.settledTransactionId || ''}
-                        onChange={e => updateParticipant(p.id, { settledTransactionId: e.target.value || undefined })}
-                        className="w-full p-2 bg-white border border-slate-200 rounded-lg text-xs font-bold outline-none"
-                      >
-                        <option value="">選擇交易...</option>
-                        {allTransactions
-                          .filter(t => t.type === (p.direction === 'they_owe_me' ? 'income' : 'expense'))
-                          .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-                          .slice(0, 50)
-                          .map(t => (
-                            <option key={t.id} value={t.id}>{t.date}・{t.merchant || '（未命名）'}・${t.amount}</option>
-                          ))}
-                      </select>
-                    )}
+                  <div className="pl-3 animate-in slide-in-from-top-1 border-l-2 border-purple-100">
+                    <SettlementFields sources={[sourceOf(p)]} overrides={p.settlement} onChange={settlement => updateParticipant(p.id, { settlement })} transactions={allTransactions} accounts={accounts} linkedIds={linkedIds} />
                   </div>
                 )}
                 {p.settled && p.wasSettledBefore && (

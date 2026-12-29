@@ -2,7 +2,8 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts';
 import { AlertCircle, Download, TrendingDown, Cat, Smile, Frown, Meh, Calendar, Settings, X, ChevronLeft, ChevronRight, ChevronDown, Zap, BarChart3, AlertTriangle, Info, PieChart as PieIcon, Search, Repeat, Wallet, Target, Cookie, AlertOctagon, Hourglass, Loader2, Sprout, Leaf, Flame, Trophy, CheckCircle2, PartyPopper, Users, ArrowDownCircle, ArrowUpCircle, Sparkles, History } from 'lucide-react';
-import { Alert, Transaction, Account, L1Category, CATEGORY_LABELS, TimeScope, WishlistItem, LongTermReserve, Budget, PenaltyConfig, STANDARD_CATEGORIES, DateRange, SharedExpense, AiReport, AiReportContent } from '../types';
+import { Alert, Transaction, Account, L1Category, CATEGORY_LABELS, TimeScope, WishlistItem, LongTermReserve, Budget, PenaltyConfig, STANDARD_CATEGORIES, DateRange, AiReport, AiReportContent } from '../types';
+import { AdvanceItem } from '../services/advanceService';
 import { addMonths, addDays, differenceInDays, format, startOfMonth, endOfMonth, startOfDay, endOfDay, parseISO } from 'date-fns';
 import { analyzeFinancialHealth, analyzeL3Anomalies, analyzeL2Frequency, getCategoryBreakdown, getCategoryPieData, detectRecurringExpenses, calculateWishlistMetrics, WishlistItemMetrics, formatWishlistPlanMessage, calculateProjectedPenalty, calculateRunway, getDateRange } from '../services/logicService';
 import { generateFinancialInterpretation, FinancialInterpretationInput } from '../services/geminiService';
@@ -19,9 +20,9 @@ interface DashboardProps {
   accounts: Account[];
   wishlistItems: WishlistItem[];
   longTermReserves: LongTermReserve[];
-  sharedExpenses: SharedExpense[];
+  advanceItems: AdvanceItem[];
   onOpenWishlist: () => void;
-  onOpenSharedExpenses: () => void;
+  onOpenAdvances: () => void;
   onPrint: () => void;
   timeScope: TimeScope;
   setTimeScope: (scope: TimeScope) => void;
@@ -112,7 +113,7 @@ const WishlistCard = ({
 };
 
 const Dashboard: React.FC<DashboardProps> = ({
-    alerts, categoryBudgets, transactions, allTransactions, accounts, wishlistItems, longTermReserves, sharedExpenses, onOpenWishlist, onOpenSharedExpenses, onPrint, timeScope, setTimeScope, cycleStartDay, dateRangeLabel, currentDate, setCurrentDate, penaltyConfig, onSaveDashboardSettings, customRange, setCustomRange, aiReports, aiReportsLoading, onSaveAiReport
+    alerts, categoryBudgets, transactions, allTransactions, accounts, wishlistItems, longTermReserves, advanceItems, onOpenWishlist, onOpenAdvances, onPrint, timeScope, setTimeScope, cycleStartDay, dateRangeLabel, currentDate, setCurrentDate, penaltyConfig, onSaveDashboardSettings, customRange, setCustomRange, aiReports, aiReportsLoading, onSaveAiReport
 }) => {
   // 本期現金流刻意「錢有進出就算」，包含代購/工作代墊/借貸與分帳結清——2026-09-21
   // Ivy 確認的規則：借出跟收回可能相隔當天、好幾天甚至跨月，現金流要看得出錢包真實的
@@ -138,16 +139,12 @@ const Dashboard: React.FC<DashboardProps> = ({
   );
   const penaltyData = useMemo(() => timeScope === 'all' ? { isOverspent: false, overage: 0, penaltyAmount: 0 } : calculateProjectedPenalty(transactions, categoryBudgets, penaltyConfig), [transactions, categoryBudgets, penaltyConfig, timeScope]);
   const runwayData = useMemo(() => calculateRunway(allTransactions, accounts, longTermReserves), [allTransactions, accounts, longTermReserves]);
-  // 共同支出／代墊分帳(階段7)：只算還沒結清的，加總「別人欠我」跟「我欠別人」各自的金額。
-  const sharedExpenseTotals = useMemo(() => {
-    let theyOweMe = 0, iOweThem = 0, unsettledCount = 0;
-    sharedExpenses.forEach(se => se.participants.forEach(p => {
-      if (p.settled) return;
-      unsettledCount++;
-      if (p.direction === 'they_owe_me') theyOweMe += p.owedAmount; else iOweThem += p.owedAmount;
-    }));
-    return { theyOweMe, iOweThem, unsettledCount };
-  }, [sharedExpenses]);
+  // 代墊款：只算還沒結清的，加總「別人欠我」跟「我欠別人」各自的金額。
+  const advanceTotals = useMemo(() => {
+    const pending = advanceItems.filter(i => !i.participant.settled);
+    const total = (direction: 'they_owe_me' | 'i_owe_them') => pending.filter(i => i.participant.direction === direction).reduce((s, i) => s + i.participant.owedAmount, 0);
+    return { theyOweMe: total('they_owe_me'), iOweThem: total('i_owe_them') };
+  }, [advanceItems]);
 
   const [expandedL2, setExpandedL2] = useState<string | null>(null);
 
@@ -815,20 +812,20 @@ const Dashboard: React.FC<DashboardProps> = ({
 
       {/* SECTION 1.6: 應收應付（階段7代墊分帳，只有真的有分帳紀錄時才顯示，避免沒用過
           這個功能的人看到一個永遠是$0的卡片） */}
-      {sharedExpenses.length > 0 && (
+      {advanceItems.length > 0 && (
         <div
-          onClick={onOpenSharedExpenses}
+          onClick={onOpenAdvances}
           className="bg-white p-6 rounded-[32px] shadow-xl shadow-orange-50/50 border border-orange-50 flex items-center justify-between gap-4 cursor-pointer hover:border-purple-100 transition"
         >
-          <h4 className="font-bold text-slate-700 flex items-center gap-2 shrink-0"><Users className="w-5 h-5 text-purple-400" />糧食往來簿</h4>
+          <h4 className="font-bold text-slate-700 flex items-center gap-2 shrink-0"><Users className="w-5 h-5 text-purple-400" />代墊款</h4>
           <div className="flex gap-6">
             <div className="text-right">
               <p className="text-[10px] font-bold text-emerald-500 uppercase flex items-center justify-end gap-1"><ArrowDownCircle className="w-3 h-3" />應收</p>
-              <p className="text-xl font-extrabold text-emerald-600">${sharedExpenseTotals.theyOweMe.toLocaleString()}</p>
+              <p className="text-xl font-extrabold text-emerald-600">${advanceTotals.theyOweMe.toLocaleString()}</p>
             </div>
             <div className="text-right">
               <p className="text-[10px] font-bold text-rose-500 uppercase flex items-center justify-end gap-1"><ArrowUpCircle className="w-3 h-3" />應付</p>
-              <p className="text-xl font-extrabold text-rose-600">${sharedExpenseTotals.iOweThem.toLocaleString()}</p>
+              <p className="text-xl font-extrabold text-rose-600">${advanceTotals.iOweThem.toLocaleString()}</p>
             </div>
           </div>
         </div>

@@ -268,9 +268,9 @@ const shots = {
     await home(page);
     await shotEl(page, '07_首頁_本期消費分類比率', '本期消費分類比率', { minWidth: 380 });
   },
-  async 糧食往來簿卡(page) {
+  async 代墊款卡(page) {
     await home(page);
-    await shotEl(page, '08_首頁_糧食往來簿摘要', '糧食往來簿', { minWidth: 700 });
+    await shotEl(page, '08_首頁_代墊款摘要', '代墊款', { minWidth: 700 });
   },
   async 分類洞察(page) {
     await home(page);
@@ -378,16 +378,16 @@ const shots = {
     await click(page, '編輯這碗跟誰分');
     await shot(page, '40_這碗跟誰分', { maxH: 2000 });
   },
-  async 糧食往來簿(page) {
+  async 代墊款(page) {
     await home(page);
-    await click(page, '糧食往來簿');
-    await shot(page, '41_糧食往來簿清單', { maxH: 1800 });
+    await click(page, '代墊款', { exact: true });
+    await shot(page, '41_代墊款清單', { maxH: 1800 });
   },
   async 標記已結清(page) {
     await home(page);
-    await click(page, '糧食往來簿');
-    await click(page, '標記已結清');
-    await shot(page, '42_糧食往來簿_標記已結清', { maxH: 1800 });
+    await click(page, '代墊款', { exact: true });
+    await click(page, '結清', { exact: true });
+    await shot(page, '42_代墊款_結清', { maxH: 1800 });
   },
 
   // ── 05 餵食核對（對帳） ──

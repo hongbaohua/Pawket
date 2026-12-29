@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { List, PieChart as PieIcon, Pencil, ArrowUpRight, ArrowDownRight, TrendingUp, Download, Upload, Cat, PawPrint, Fish, Coffee, Home, Utensils, Car, PiggyBank, Wallet, Plus, Trash2, RotateCcw, Target, Search, X, Filter, ChevronDown, ChevronUp, CornerDownRight, CreditCard, Coins, Divide, Undo2, LogOut, Repeat, FileSearch, History, Settings, Copy } from 'lucide-react';
+import { List, HandCoins, PieChart as PieIcon, Pencil, ArrowUpRight, ArrowDownRight, TrendingUp, Download, Upload, Cat, PawPrint, Fish, Coffee, Home, Utensils, Car, PiggyBank, Wallet, Plus, Trash2, RotateCcw, Target, Search, X, Filter, ChevronDown, ChevronUp, CornerDownRight, CreditCard, Coins, Divide, Undo2, LogOut, Repeat, FileSearch, History, Settings, Copy } from 'lucide-react';
 import Dashboard from './components/Dashboard';
 import ReconcileView from './components/ReconcileView';
 import { toReconciledRow } from './services/reconciliationService';
@@ -14,7 +14,8 @@ import Auth from './components/Auth';
 import AccountsModal from './components/AccountsModal';
 import TransferModal from './components/TransferModal';
 import SharedExpenseModal from './components/SharedExpenseModal';
-import SharedExpenseListModal from './components/SharedExpenseListModal';
+import AdvancesPage from './components/AdvancesPage';
+import { AdvanceItem, SettlementDraft, buildAdvanceItems, reopenIfSettlementDeleted, settleAdvances } from './services/advanceService';
 import ActivityLogPage from './components/ActivityLogPage';
 import SettingsModal from './components/SettingsModal';
 import { matchesCategoryFilter } from './components/TransactionFilterPanel';
@@ -110,9 +111,9 @@ const App: React.FC = () => {
 
   // 記住目前在哪一頁，重新整理不要跳回首頁（Ivy 2026-08-03反應：在明細本/對帳
   // 頁面重新整理，畫面卻整個跳回貓咪指揮中心，很容易搞丟正在看的內容）。
-  const [view, setView] = useState<'dashboard' | 'transactions' | 'reconcile' | 'activityLog'>(() => {
+  const [view, setView] = useState<'dashboard' | 'transactions' | 'advances' | 'reconcile' | 'activityLog'>(() => {
     const saved = localStorage.getItem('pawket_view');
-    return saved === 'transactions' || saved === 'reconcile' || saved === 'activityLog' ? saved : 'dashboard';
+    return saved === 'transactions' || saved === 'advances' || saved === 'reconcile' || saved === 'activityLog' ? saved : 'dashboard';
   });
   useEffect(() => { localStorage.setItem('pawket_view', view); }, [view]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -124,11 +125,13 @@ const App: React.FC = () => {
   const [reconcileMemoryError, setReconcileMemoryError] = useState(false);
   // 最近一次存檔的進度。重新讀取記帳資料前要先等它寫完，不然會讀回修改前的舊內容。
   const lastSaveRef = useRef<Promise<unknown>>(Promise.resolve());
-  const [sharedExpenses, setSharedExpenses] = useState<SharedExpense[]>([]);
+  const [storedSharedExpenses, setSharedExpenses] = useState<SharedExpense[]>([]);
+  // 收款紀錄被刪掉的，自動回到待結清；畫面一律用這份
+  const sharedExpenses = useMemo(() => reopenIfSettlementDeleted(storedSharedExpenses, transactions), [storedSharedExpenses, transactions]);
+  const advanceItems = useMemo(() => buildAdvanceItems(transactions, sharedExpenses), [transactions, sharedExpenses]);
   // 共同支出／代墊分帳(階段7)：正在設定分攤明細的交易(開EditTransactionModal時的「設定
-  // 分攤明細」按鈕觸發)，跟「應收應付總覽」清單彈窗，是兩個獨立的入口但共用同一份資料。
+  // 分攤明細」按鈕觸發)，跟「代墊款」頁面是兩個獨立的入口但共用同一份資料。
   const [managingSharedExpenseTx, setManagingSharedExpenseTx] = useState<Transaction | null>(null);
-  const [isSharedExpenseListOpen, setIsSharedExpenseListOpen] = useState(false);
   const [isAccountsModalOpen, setIsAccountsModalOpen] = useState(false);
   const [dataLoading, setDataLoading] = useState(true);
   const [alerts, setAlerts] = useState<Alert[]>([]);
@@ -616,14 +619,13 @@ const App: React.FC = () => {
       if (options?.additionalTransfer) {
         upsertTransaction(userId, options.additionalTransfer).catch(err => console.error('儲存儲值交易失敗', err));
       }
-      if (options?.pendingSharedExpense) {
-        const expense = options.pendingSharedExpense;
-        txSaved.then(() => upsertSharedExpense(userId, expense).catch(err => console.error('儲存分攤明細失敗', err)));
-      }
-      if (options?.pendingAdditionalSettlements?.length) {
-        options.pendingAdditionalSettlements.forEach(tx => {
-          txSaved.then(() => upsertTransaction(userId, tx).catch(err => console.error('儲存結算交易失敗', err)));
-        });
+      // 結清紀錄也要先存好，分帳資料的 settled_transaction_id 才連得上
+      if (options?.pendingSharedExpense || options?.pendingAdditionalSettlements?.length) {
+        const { pendingSharedExpense: expense, pendingAdditionalSettlements: settlements = [] } = options;
+        lastSaveRef.current = txSaved
+          .then(() => upsertTransactions(userId, settlements))
+          .then(() => expense && upsertSharedExpense(userId, expense))
+          .catch(err => console.error('儲存分攤明細／結清紀錄失敗', err));
       }
     }
     // 對帳模組「新增這筆」流程：這次存檔如果是為了補一列銀行對帳單資料，把這次確認的
@@ -680,36 +682,31 @@ const App: React.FC = () => {
     }
     setManagingSharedExpenseTx(null);
     if (userId) {
-      upsertSharedExpense(userId, expense).catch(err => console.error('儲存分攤明細失敗', err));
-      additionalSettlements.forEach(tx => {
-        upsertTransaction(userId, tx).catch(err => console.error('儲存結算交易失敗', err));
-      });
+      lastSaveRef.current = upsertTransactions(userId, additionalSettlements)
+        .then(() => upsertSharedExpense(userId, expense))
+        .catch(err => console.error('儲存分攤明細／結清紀錄失敗', err));
       if (additionalSettlements.length > 0) {
         logActivity('add', `分攤明細順便記的結算交易（${additionalSettlements.length} 筆）`, additionalSettlements.map(t => t.id), []);
       }
     }
   };
 
-  // 應收應付總覽清單「標記已結清」用：更新對應SharedExpense裡的那一個參與者，
-  // 整份SharedExpense重送(upsertSharedExpense本來就是整份參與者陣列replace的設計)。
-  const handleSettleSharedExpenseParticipant = (sharedExpenseId: string, participant: SharedExpenseParticipant, additionalSettlement?: Transaction) => {
-    const target = sharedExpenses.find(se => se.id === sharedExpenseId);
-    if (!target) return;
-    const updatedExpense: SharedExpense = {
-      ...target,
-      participants: target.participants.map(p => p.id === participant.id ? participant : p),
-    };
-    setSharedExpenses(prev => prev.map(se => se.id === sharedExpenseId ? updatedExpense : se));
-    if (additionalSettlement) {
-      setTransactions(prev => [additionalSettlement, ...prev]);
+  // 代墊款頁面的「結清」：一次可以結清好幾筆。收付紀錄要先存進資料庫，分帳資料才連得上它。
+  const handleSettleAdvances = (items: AdvanceItem[], draft: SettlementDraft) => {
+    const { expenses, transactions: settlementTxs } = settleAdvances(items, draft, transactions);
+    setSharedExpenses(prev => [...prev.filter(se => !expenses.some(e => e.id === se.id)), ...expenses]);
+    if (settlementTxs.length > 0) setTransactions(prev => [...settlementTxs, ...prev]);
+    if (!userId) return;
+    if (settlementTxs.length > 0) {
+      logActivity('add', `代墊款結清「${settlementTxs[0].merchant}」（${items[0].participant.name}，${settlementTxs.length} 筆）`, settlementTxs.map(t => t.id), []);
     }
-    if (userId) {
-      upsertSharedExpense(userId, updatedExpense).catch(err => console.error('更新分攤結清狀態失敗', err));
-      if (additionalSettlement) {
-        upsertTransaction(userId, additionalSettlement).catch(err => console.error('儲存結算交易失敗', err));
-        logActivity('add', `標記結清順便記的結算交易「${additionalSettlement.merchant || ''}」`, [additionalSettlement.id], []);
-      }
-    }
+    lastSaveRef.current = (async () => {
+      await upsertTransactions(userId, settlementTxs);
+      for (const expense of expenses) await upsertSharedExpense(userId, expense);
+    })().catch(err => {
+      console.error('儲存結清失敗', err);
+      alert(`結清沒有存成功，請重新整理後再確認一次。\n\n${formatSupabaseError(err)}`);
+    });
   };
 
   // 對帳模組用：取消「不用記」
@@ -920,6 +917,14 @@ const App: React.FC = () => {
     const tx = deletedTransactions.find(t => t.id === id);
     if (!window.confirm(`確定要永久刪除「${tx?.merchant || '這筆'}」嗎？這次真的沒辦法救回了。`)) return;
     try {
+        // 刪掉的如果是收款紀錄，先把代墊改回待結清；永久刪除後連結會消失，就認不出來了
+        if (userId) {
+          for (const se of storedSharedExpenses.filter(se => se.participants.some(p => p.settledTransactionId === id))) {
+            const reopened = reopenIfSettlementDeleted([se], transactions)[0];
+            await upsertSharedExpense(userId, reopened);
+            setSharedExpenses(prev => prev.map(x => x.id === reopened.id ? reopened : x));
+          }
+        }
         await permanentlyDeleteTransaction(id);
         setDeletedTransactions(prev => prev.filter(t => t.id !== id));
     } catch (err) {
@@ -1160,13 +1165,14 @@ const App: React.FC = () => {
           {/* 新增收支：故意放在側欄最上面、跟頁面導覽分開，不管現在在哪一頁(首頁/明細本/
               對帳)都能直接點，不用先切到明細本才找得到新增按鈕（Ivy 2026-08反應過）。
               EditTransactionModal是掛在畫面最外層渲染的，不受目前view影響，可以直接開。 */}
-          <button onClick={handleAddTransaction} className="shrink-0 lg:w-full flex items-center gap-1.5 lg:gap-4 p-2 lg:p-4 rounded-2xl lg:rounded-3xl transition-all duration-300 font-bold bg-emerald-400 hover:bg-emerald-500 text-white shadow-md shadow-emerald-100 active:scale-95"><Plus className="w-5 h-5 lg:w-6 lg:h-6 shrink-0" /><span className="text-[10px] leading-tight lg:text-base whitespace-nowrap">新增收支</span></button>
+          <button onClick={handleAddTransaction} className="shrink-0 lg:w-full flex flex-col lg:flex-row items-center gap-0.5 lg:gap-4 p-1.5 lg:p-4 rounded-2xl lg:rounded-3xl transition-all duration-300 font-bold bg-emerald-400 hover:bg-emerald-500 text-white shadow-md shadow-emerald-100 active:scale-95"><Plus className="w-5 h-5 lg:w-6 lg:h-6 shrink-0" /><span className="text-[10px] leading-tight lg:text-base whitespace-nowrap">新增收支</span></button>
           {/* 明細本是最常用的功能，排最前面；餵食帳單(舊的整批OCR新增功能)2026-07-27
               已移除，改用對帳(比對已有資料、只新增真正遺漏的部分，不會重複新增)。
               願望清單/帳戶管理比較像系統設定，移出主導覽、收進下面的「更多」選單，
               騰出空間讓手機版也能顯示文字標籤（純icon太難辨識，Ivy反應過）。 */}
-          <button onClick={() => setView('transactions')} className={`shrink-0 lg:w-full flex items-center gap-1.5 lg:gap-4 p-2 lg:p-4 rounded-2xl lg:rounded-3xl transition-all duration-300 font-bold group border-2 ${view === 'transactions' ? 'bg-amber-50 border-amber-100 text-amber-500 shadow-sm' : 'border-transparent text-slate-400 hover:bg-orange-50/50'}`}><List className={`w-5 h-5 lg:w-6 lg:h-6 shrink-0 ${view === 'transactions' ? 'text-amber-500' : 'text-slate-400'}`} /><span className="text-[10px] leading-tight lg:text-base whitespace-nowrap">明細本</span></button>
-          <button onClick={() => setView('reconcile')} className={`shrink-0 lg:w-full flex items-center gap-1.5 lg:gap-4 p-2 lg:p-4 rounded-2xl lg:rounded-3xl transition-all duration-300 font-bold group border-2 ${view === 'reconcile' ? 'bg-sky-50 border-sky-100 text-sky-500 shadow-sm' : 'border-transparent text-slate-400 hover:bg-orange-50/50'}`}><FileSearch className={`w-5 h-5 lg:w-6 lg:h-6 shrink-0 ${view === 'reconcile' ? 'text-sky-500' : 'text-slate-400'}`} /><span className="text-[10px] leading-tight lg:text-base whitespace-nowrap">餵食核對</span></button>
+          <button onClick={() => setView('transactions')} className={`shrink-0 lg:w-full flex flex-col lg:flex-row items-center gap-0.5 lg:gap-4 p-1.5 lg:p-4 rounded-2xl lg:rounded-3xl transition-all duration-300 font-bold group border-2 ${view === 'transactions' ? 'bg-amber-50 border-amber-100 text-amber-500 shadow-sm' : 'border-transparent text-slate-400 hover:bg-orange-50/50'}`}><List className={`w-5 h-5 lg:w-6 lg:h-6 shrink-0 ${view === 'transactions' ? 'text-amber-500' : 'text-slate-400'}`} /><span className="text-[10px] leading-tight lg:text-base whitespace-nowrap">明細本</span></button>
+          <button onClick={() => setView('advances')} className={`shrink-0 lg:w-full flex flex-col lg:flex-row items-center gap-0.5 lg:gap-4 p-1.5 lg:p-4 rounded-2xl lg:rounded-3xl transition-all duration-300 font-bold group border-2 ${view === 'advances' ? 'bg-purple-50 border-purple-100 text-purple-500 shadow-sm' : 'border-transparent text-slate-400 hover:bg-orange-50/50'}`}><HandCoins className={`w-5 h-5 lg:w-6 lg:h-6 shrink-0 ${view === 'advances' ? 'text-purple-500' : 'text-slate-400'}`} /><span className="text-[10px] leading-tight lg:text-base whitespace-nowrap">代墊款</span></button>
+          <button onClick={() => setView('reconcile')} className={`shrink-0 lg:w-full flex flex-col lg:flex-row items-center gap-0.5 lg:gap-4 p-1.5 lg:p-4 rounded-2xl lg:rounded-3xl transition-all duration-300 font-bold group border-2 ${view === 'reconcile' ? 'bg-sky-50 border-sky-100 text-sky-500 shadow-sm' : 'border-transparent text-slate-400 hover:bg-orange-50/50'}`}><FileSearch className={`w-5 h-5 lg:w-6 lg:h-6 shrink-0 ${view === 'reconcile' ? 'text-sky-500' : 'text-slate-400'}`} /><span className="text-[10px] leading-tight lg:text-base whitespace-nowrap">餵食核對</span></button>
         </nav>
         {/* 用戶名稱/大頭貼是「總設定」入口：願望清單本身在側欄下方已經有常駐的卡片可以點
             （桌機版），不需要再開一個獨立按鈕；帳戶管理、登出這種比較像系統設定的動作
@@ -1215,7 +1221,7 @@ const App: React.FC = () => {
             timeScope={timeScope} setTimeScope={setTimeScope} cycleStartDay={cycleStartDay} dateRangeLabel={dateRange.label}
             currentDate={currentDate} setCurrentDate={setCurrentDate} penaltyConfig={penaltyConfig} onSaveDashboardSettings={handleSaveDashboardSettings}
             customRange={customRange} setCustomRange={setCustomRange} accounts={accounts}
-            sharedExpenses={sharedExpenses} onOpenSharedExpenses={() => setIsSharedExpenseListOpen(true)}
+            advanceItems={advanceItems} onOpenAdvances={() => setView('advances')}
             aiReports={aiReports} aiReportsLoading={aiReportsLoading} onSaveAiReport={handleSaveAiReport}
           />}
         {view === 'reconcile' && (
@@ -1235,6 +1241,9 @@ const App: React.FC = () => {
             onApplyReconcileStatuses={handleApplyReconcileStatuses}
             onOpenAccountsModal={() => setIsAccountsModalOpen(true)}
           />
+        )}
+        {view === 'advances' && (
+          <AdvancesPage items={advanceItems} sharedExpenses={sharedExpenses} transactions={transactions} accounts={accounts} onOpenTransaction={t => openEditor(t)} onSettle={handleSettleAdvances} />
         )}
         {view === 'activityLog' && (
           <ActivityLogPage items={activityLog} loading={activityLogLoading} onRestore={handleRestoreActivityLog} />
@@ -1335,34 +1344,16 @@ const App: React.FC = () => {
                                   {t.specialTag.counterparty ? `・${t.specialTag.counterparty}` : ''}
                                 </span>
                               )}
-                              {(() => {
-                                const se = sharedExpenses.find(se => se.transactionId === t.id);
-                                if (!se) return null;
-                                const unsettled = se.participants.filter(p => !p.settled);
-                                if (unsettled.length === 0) return null;
-                                const oweMe = unsettled.filter(p => p.direction === 'they_owe_me').reduce((s, p) => s + p.owedAmount, 0);
-                                const oweThem = unsettled.filter(p => p.direction === 'i_owe_them').reduce((s, p) => s + p.owedAmount, 0);
-                                return (
-                                  <>
-                                    {oweMe > 0 && <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-600">應收${oweMe}</span>}
-                                    {oweThem > 0 && <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-rose-100 text-rose-600">應付${oweThem}</span>}
-                                  </>
-                                );
-                              })()}
-                              {/* 2026-08-13新增：這筆如果是某個分帳/借貸的「結清用交易」（點過「這碗跟誰分→
-                                  已結清」時連結進來的），標一個徽章讓對應的兩筆看得出彼此相關，不用自己猜。 */}
-                              {(() => {
-                                const settlingFor = sharedExpenses.find(se => se.participants.some(p => p.settledTransactionId === t.id));
-                                if (!settlingFor) return null;
-                                const participant = settlingFor.participants.find(p => p.settledTransactionId === t.id)!;
-                                const originalTx = transactions.find(tx => tx.id === settlingFor.transactionId);
-                                const label = participant.direction === 'they_owe_me' ? '已收回' : '已還款';
-                                return (
-                                  <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-sky-100 text-sky-600" title={originalTx ? `對應 ${originalTx.date}「${originalTx.merchant}」的結清` : '結清用交易'}>
-                                    {label}{originalTx ? `・對應${originalTx.date}` : ''}
-                                  </span>
-                                );
-                              })()}
+                              {/* 代墊款的狀態：原始那筆跟收款那筆都有徽章，點了直接開對應的另一筆 */}
+                              {advanceItems.filter(i => i.sourceTx?.id === t.id).map(i => {
+                                const { settled, direction, owedAmount } = i.participant;
+                                if (!settled) return <button key={i.key} type="button" onClick={() => setView('advances')} title="到代墊款頁面結清" className={`text-[10px] font-black px-2 py-0.5 rounded-full ${direction === 'they_owe_me' ? 'bg-emerald-100 text-emerald-600' : 'bg-rose-100 text-rose-600'}`}>{direction === 'they_owe_me' ? '應收' : '應付'}${formatMoney(owedAmount)}</button>;
+                                if (!i.settlementTx) return null;
+                                return <button key={i.key} type="button" onClick={() => openEditor(i.settlementTx!)} title={`打開「${i.settlementTx.merchant}」`} className="text-[10px] font-black px-2 py-0.5 rounded-full bg-sky-100 text-sky-600 underline underline-offset-2">已結清・{i.settlementTx.date}</button>;
+                              })}
+                              {advanceItems.filter(i => i.settlementTx?.id === t.id && i.sourceTx).map(i => (
+                                <button key={`from-${i.key}`} type="button" onClick={() => openEditor(i.sourceTx!)} title="打開原始那筆" className="text-[10px] font-black px-2 py-0.5 rounded-full bg-sky-100 text-sky-600 underline underline-offset-2">{i.participant.direction === 'they_owe_me' ? '已收回' : '已還款'}・對應{i.date} {i.sourceTx!.merchant}</button>
+                              ))}
                             </span>
                             {t.items && t.items.length > 0 && (() => {
                               const isRowExpanded = expandedRowIds.has(t.id);
@@ -1557,17 +1548,9 @@ const App: React.FC = () => {
           existing={sharedExpenses.find(se => se.transactionId === managingSharedExpenseTx.id)}
           accounts={accounts}
           allTransactions={transactions}
+          sharedExpenses={sharedExpenses}
           onClose={() => setManagingSharedExpenseTx(null)}
           onSave={handleSaveSharedExpense}
-        />
-      )}
-      {isSharedExpenseListOpen && (
-        <SharedExpenseListModal
-          sharedExpenses={sharedExpenses}
-          transactions={transactions}
-          accounts={accounts}
-          onClose={() => setIsSharedExpenseListOpen(false)}
-          onSettle={handleSettleSharedExpenseParticipant}
         />
       )}
       {transferModalState.open && <TransferModal accounts={accounts} transaction={transferModalState.transaction} onClose={() => setTransferModalState({ open: false })} onSave={handleTransferSave} />}

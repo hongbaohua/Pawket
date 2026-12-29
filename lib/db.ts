@@ -521,18 +521,6 @@ export const deleteSharedExpense = async (id: string): Promise<void> => {
   if (error) throw error;
 };
 
-export const markParticipantSettled = async (
-  participantId: string,
-  settleMethod: NonNullable<SharedExpenseParticipant['settleMethod']>,
-  settledDate: string
-): Promise<void> => {
-  const { error } = await supabase
-    .from('shared_expense_participants')
-    .update({ settled: true, settle_method: settleMethod, settled_date: settledDate })
-    .eq('id', participantId);
-  if (error) throw error;
-};
-
 // ── 編輯歷程紀錄（2026-08-31起記錄所有會動到transactions表的操作，見migration_007說明＋
 // types.ts的ActivityActionType）──
 // beforeSnapshot直接存Transaction(camelCase)格式的JSON，不特別轉成TransactionRow——

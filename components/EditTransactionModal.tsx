@@ -2,10 +2,12 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Transaction, L1Category, CATEGORY_LABELS, TransactionType, STANDARD_CATEGORIES, Account, Discount, SpecialTag, TransactionItem, SharedExpense, SharedExpenseParticipant } from '../types';
 import { X, Save, Tag, Store, ArrowUpCircle, ArrowDownCircle, Pencil, Plus, ChevronDown, ChevronLeft, ChevronRight, Check, Trash2, AlertCircle, Wallet, Receipt, StickyNote, ShoppingBag, UserCheck, CreditCard, Calculator, Divide, Zap, Loader2, Users, Layers, Ungroup } from 'lucide-react';
-import { calculateAccountBalances, getItemAmount, formatMoney, SETTLE_METHODS, buildSettlementTransaction } from '../services/logicService';
+import { calculateAccountBalances, getItemAmount, formatMoney } from '../services/logicService';
 import { analyzeReceiptItems, ReceiptAnalysisResult } from '../services/geminiService';
 import { v4 as uuidv4 } from 'uuid';
 import SharedExpenseModal from './SharedExpenseModal';
+import SettlementFields from './SettlementFields';
+import { SettlementOverrides, SettlementSource, resolveSettlement, buildSettlementTransactions, settledFields, describeContent, getLinkedSettlementIds, todayStr } from '../services/advanceService';
 import { CalcInput } from './CalcInput';
 import { SufengdaCalculator } from './SufengdaCalculator';
 import { SUFENGDA_WALLET_DISCOUNT_LABEL } from '../services/sufengdaCalc';
@@ -546,19 +548,42 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
     tagType === 'proxy_purchase' || txType === 'income' ? 'i_owe_them' : 'they_owe_me';
   const [quickSettled, setQuickSettled] = useState(false);
   const [quickSettleDirection, setQuickSettleDirection] = useState<SharedExpenseParticipant['direction']>(defaultQuickSettleDirection(specialTagType));
-  const [quickSettleMethod, setQuickSettleMethod] = useState<NonNullable<SharedExpenseParticipant['settleMethod']>>('現金');
-  const [quickSettleAccountId, setQuickSettleAccountId] = useState<string>(accounts.find(a => !a.isArchived)?.id || '');
+  // 結清的日期／帳戶／名稱／品項都先自動帶好，這裡只記使用者手動改過的
+  const [quickSettlement, setQuickSettlement] = useState<SettlementOverrides>({});
+  // 手動選過方向＝要追蹤這筆，沒勾已結清也會列進「代墊款」（代購預設不追蹤，因為通常錢已經付清了）
+  const [directionTouched, setDirectionTouched] = useState(false);
   // 已經用完整版「這碗跟誰分」設過多人/部分金額分帳資料的話，快速結清這組UI就不顯示，
   // 避免兩套機制同時想寫同一筆分帳資料互相覆蓋。
-  const hasCustomSharedExpense = sharedExpenses.some(se => se.transactionId === transaction.id) || !!pendingSharedExpense;
+  const ownIds = new Set([transaction.id, ...(splitGroup || []).map(t => t.id)]);
+  const hasCustomSharedExpense = sharedExpenses.some(se => ownIds.has(se.transactionId)) || !!pendingSharedExpense;
+  const linkedSettlementIds = useMemo(() => getLinkedSettlementIds(sharedExpenses), [sharedExpenses]);
+  // 這筆本身就是某筆代墊的收款／付款紀錄：不用再問它結清了沒
+  const settlesAdvance = linkedSettlementIds.has(transaction.id);
 
   // 切換「特殊性質」類型時，方向猜測跟著重新套用預設值——避免切到借貸手動選了
   // 「我欠對方」之後，又切回代購/工作代墊時殘留著不相關的手動選擇。使用者這次
   // 如果不同意猜測，切換之後還是可以再手動調整一次，不會被鎖死。
   useEffect(() => {
     setQuickSettleDirection(defaultQuickSettleDirection(specialTagType, type));
+    setDirectionTouched(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [specialTagType, type]);
+
+  // 從表單目前填的內容組出「要結清的這筆」，結清紀錄的品項跟備註就會跟著一起更新
+  const quickSettleSource = (): SettlementSource => ({
+    key: transaction.id,
+    name: specialTagCounterparty.trim() || '對方',
+    amount: parseFloat(amount.toString()) || 0,
+    direction: quickSettleDirection,
+    tagType: specialTagType !== 'none' ? specialTagType : undefined,
+    tagNote: specialTagNote.trim() || undefined,
+    date,
+    merchant,
+    content: describeContent(merchant, items),
+  });
+  const isNew = !allTransactions.some(t => t.id === transaction.id);
+  // 新增時通常當下就結清，用同一天；事後才回來勾的話，預設今天
+  const quickSettleDate = isNew ? date : todayStr();
 
   // Validation State
   const [errors, setErrors] = useState<Record<string, boolean>>({});
@@ -582,7 +607,6 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
   // 不能用「商家名稱空白/金額是0」判斷——2026-08-06新增「複製這筆」功能後，複製出來的草稿
   // 商家/金額都帶著原本的值(非空)，但那筆id是全新的、還沒存檔，舊的判斷法會誤判成「編輯中」，
   // 導致「這碗跟誰分」這種「只有已存在的交易才能設定」的按鈕在還沒存檔的草稿上就顯示出來。
-  const isNew = !allTransactions.some(t => t.id === transaction.id);
 
   // 2026-07-22 Ivy反應手機版一次列出所有欄位很容易漏填，改成分4步驟：
   // 1.日期/店家/收支/通道/帳戶 2.性質/品項/金額 3.分類(自動推薦)+分裝詢問 4.備註。
@@ -912,8 +936,11 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
     // 快速結清（見上面quickSettled狀態的說明）：特殊性質有標記、還沒被完整版「這碗跟誰分」
     // 設過自訂分帳資料、而且這次真的勾了已結清，才自動組出整筆金額的分帳明細+結清交易。
     const finalAmount = parseFloat(amount.toString());
-    const quickSettleName = specialTagCounterparty.trim() || '對方';
-    const quickSettleExpense: SharedExpense | undefined = (specialTagType !== 'none' && !hasCustomSharedExpense && quickSettled)
+    const quickSources = [quickSettleSource()];
+    const quickDraft = resolveSettlement(quickSources, quickSettlement, allTransactions, accounts, quickSettleDate);
+    const canQuickSettle = specialTagType !== 'none' && !hasCustomSharedExpense && !settlesAdvance;
+    const quickSettlementResult = canQuickSettle && quickSettled ? buildSettlementTransactions(quickSources, quickDraft) : undefined;
+    const quickSettleExpense: SharedExpense | undefined = canQuickSettle && (quickSettled || directionTouched)
       ? {
           id: uuidv4(),
           transactionId: transaction.id,
@@ -921,27 +948,13 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
           myShare: 0,
           participants: [{
             id: uuidv4(),
-            name: quickSettleName,
+            name: quickSources[0].name,
             owedAmount: finalAmount,
             direction: quickSettleDirection,
-            settled: true,
-            settleMethod: quickSettleMethod,
-            settledDate: date,
+            settled: false,
+            ...(quickSettlementResult ? settledFields(quickDraft, quickSettlementResult.idByKey[transaction.id], allTransactions) : {}),
           }],
         }
-      : undefined;
-    const quickSettleTx: Transaction | undefined = quickSettleExpense
-      ? buildSettlementTransaction({
-          name: quickSettleName,
-          amount: finalAmount,
-          direction: quickSettleDirection,
-          settleMethod: quickSettleMethod,
-          accountId: quickSettleAccountId,
-          date,
-          // 結清交易沿用原本那筆的特殊性質，畫面上才看得出這筆還款是代購/代墊/借貸
-          // 哪一種；消費分析也會一起排除（見 logicService 的 isOwnMoney）。
-          sourceTagType: specialTagType !== 'none' ? specialTagType : undefined,
-        })
       : undefined;
 
     const namedItems = items.filter(it => it.name.trim()).map(it => ({ ...it, name: it.name.trim() }));
@@ -995,7 +1008,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
       pendingSharedExpense: pendingSharedExpense || quickSettleExpense,
       pendingAdditionalSettlements: pendingAdditionalSettlements.length > 0
         ? pendingAdditionalSettlements
-        : (quickSettleTx ? [quickSettleTx] : undefined),
+        : quickSettlementResult?.transactions,
     });
     onClose();
   };
@@ -1350,7 +1363,8 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                       編輯這碗跟誰分
                     </button>
                   )}
-                  {!hasCustomSharedExpense && (
+                  {settlesAdvance && <p className="text-[11px] font-bold text-slate-400">這筆是代墊款的結清紀錄，已經連到原始那筆。</p>}
+                  {!hasCustomSharedExpense && !settlesAdvance && (
                     <div className="pt-1 space-y-2">
                       {/* 2026-09-14修正：方向一律顯示可切換，不只借貸——代購/工作代墊的
                           預設方向猜測不一定對(Ivy就抓到代購的預設猜反了)，讓使用者隨時
@@ -1363,7 +1377,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                           <button
                             key={opt.key}
                             type="button"
-                            onClick={() => setQuickSettleDirection(opt.key)}
+                            onClick={() => { setQuickSettleDirection(opt.key); setDirectionTouched(true); }}
                             className={`flex-1 py-1.5 rounded-lg font-bold text-xs transition-all ${quickSettleDirection === opt.key ? 'bg-white text-purple-600 shadow-sm' : 'text-slate-400'}`}
                           >
                             {opt.label}
@@ -1380,30 +1394,12 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                         已結清（整筆 ${formatMoney(parseFloat(amount.toString()) || 0)} 都已經清了）
                       </label>
                       {quickSettled && (
-                        <div className="pl-6 space-y-2 animate-in slide-in-from-top-1 border-l-2 border-purple-100">
-                          <div className="flex flex-wrap gap-1.5">
-                            {SETTLE_METHODS.map(m => (
-                              <button
-                                key={m}
-                                type="button"
-                                onClick={() => setQuickSettleMethod(m)}
-                                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition-all ${quickSettleMethod === m ? 'bg-purple-500 text-white border-purple-500' : 'bg-white text-slate-500 border-slate-200 hover:border-purple-200'}`}
-                              >
-                                {m}
-                              </button>
-                            ))}
-                          </div>
-                          <select
-                            value={quickSettleAccountId}
-                            onChange={(e) => setQuickSettleAccountId(e.target.value)}
-                            className="w-full p-2 bg-white border border-slate-200 rounded-lg text-xs font-bold outline-none"
-                          >
-                            {accounts.filter(a => !a.isArchived).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-                          </select>
-                          <p className="text-[10px] text-slate-400">
-                            存檔後會自動產生一筆{quickSettleDirection === 'they_owe_me' ? '收到這筆錢的收入' : '付出這筆錢的支出'}交易，存進上面選的帳戶。
-                          </p>
+                        <div className="pl-3 animate-in slide-in-from-top-1 border-l-2 border-purple-100">
+                          <SettlementFields sources={[quickSettleSource()]} overrides={quickSettlement} onChange={setQuickSettlement} transactions={allTransactions} accounts={accounts} linkedIds={linkedSettlementIds} defaultDate={quickSettleDate} />
                         </div>
+                      )}
+                      {!quickSettled && (specialTagType !== 'proxy_purchase' || directionTouched) && (
+                        <p className="text-[11px] text-slate-400">還沒結清的話不用勾，存檔後會列在「代墊款」，收到錢再去那裡結清。</p>
                       )}
                       {(isNew || onManageSharedExpense) && (
                         <button
@@ -2051,6 +2047,8 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
         transaction={{
           ...transaction,
           merchant,
+          date,
+          items,
           amount: parseFloat(amount.toString()) || transaction.amount,
           specialTag: specialTagType !== 'none'
             ? { type: specialTagType, counterparty: specialTagCounterparty.trim() || undefined, note: specialTagNote.trim() || undefined }
@@ -2059,6 +2057,7 @@ const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
         existing={pendingSharedExpense}
         accounts={accounts}
         allTransactions={allTransactions}
+        sharedExpenses={sharedExpenses}
         onClose={() => setShowLocalSharedExpenseModal(false)}
         onSave={(expense, additionalSettlements) => {
           setPendingSharedExpense(expense);

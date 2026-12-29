@@ -1,6 +1,5 @@
 
-import { Transaction, Account, Budget, Alert, L1Category, CATEGORY_LABELS, TimeScope, DateRange, WishlistItem, PenaltyConfig, MerchantAlias, MerchantAliasCandidate, LongTermReserve, TransactionItem, SharedExpenseParticipant, SpecialTag } from '../types';
-import { v4 as uuidv4 } from 'uuid';
+import { Transaction, Account, Budget, Alert, L1Category, CATEGORY_LABELS, TimeScope, DateRange, WishlistItem, PenaltyConfig, MerchantAlias, MerchantAliasCandidate, LongTermReserve, TransactionItem, SharedExpenseParticipant } from '../types';
 import { STANDARD_CATEGORIES } from '../config/categories';
 import { format, getDaysInMonth, getDate, startOfMonth, endOfMonth, addMonths, subMonths, differenceInDays, isAfter, isBefore, startOfDay, endOfDay, parseISO, startOfYear, getMonth, getYear, isSameMonth, differenceInMonths, subDays, addDays } from 'date-fns';
 import {
@@ -20,7 +19,7 @@ const fromCents = (val: number) => val / 100;
 
 // ── 「這筆錢算不算你自己的消費」的統一判斷 ──────────────────────────
 //
-// 分帳結清交易的辨識標記：buildSettlementTransaction 產生的「順便記一筆」都會帶這個
+// 分帳結清交易的辨識標記：advanceService 產生的結清紀錄都會帶這個
 // 細項標籤。用標籤辨識就不需要額外的資料庫欄位，而且這個規則上線前已經存在的舊結清
 // 紀錄也會一起被涵蓋到，不用回頭改資料。
 export const SETTLEMENT_L3 = '分帳結清';
@@ -49,50 +48,8 @@ export const formatMoney = (n: number): string =>
   (Math.round(n * 100) / 100).toLocaleString('zh-TW', { maximumFractionDigits: 2 });
 
 // 共同支出/代墊分帳「標記已結清」共用的結清方式選項——SharedExpenseModal、
-// SharedExpenseListModal、EditTransactionModal的快速結清都用同一份，不要各自宣告一份。
+// 代墊款頁面、EditTransactionModal的快速結清都用同一份，不要各自宣告一份。
 export const SETTLE_METHODS: NonNullable<SharedExpenseParticipant['settleMethod']>[] = ['現金', '轉帳', 'LINE Pay Money', '其他'];
-
-// 標記已結清時選「順便記一筆」，用這個組出對應的收入/支出交易——「對方欠我」收回來的錢
-// 算收入，「我欠對方」還出去的錢算支出。分類刻意不用陣列第一項的通用預設值（income會被
-// 誤標成薪資收入，expense會被誤標成餐飲食品），固定用語意上比較貼近的「其他」/「社交人情」。
-export const buildSettlementTransaction = (params: {
-  name: string;
-  amount: number;
-  direction: SharedExpenseParticipant['direction'];
-  settleMethod: SharedExpenseParticipant['settleMethod'];
-  accountId?: string;
-  date?: string;
-  // 原始那筆交易的特殊性質（代購/工作代墊/借貸），用來決定結清交易要掛哪一種標記。
-  // 沒傳的話當成借貸——那是最單純的「純粹還錢」情境。
-  sourceTagType?: SpecialTag['type'];
-}): Transaction => {
-  const isIncome = params.direction === 'they_owe_me';
-  const l1 = isIncome ? L1Category.INCOME : L1Category.VARIABLE;
-  const l2 = isIncome ? '其他' : '社交人情';
-  return {
-    id: uuidv4(),
-    date: params.date || new Date().toISOString().split('T')[0],
-    merchant: `分帳結清：${params.name}`,
-    originalText: 'Shared Expense Settlement',
-    amount: params.amount,
-    type: isIncome ? 'income' : 'expense',
-    accountId: params.accountId || undefined,
-    // 付款通道名稱跟 Ivy 手記的一致（2026-12-13）：結清方式選「轉帳」時，收錢記「轉入」、
-    // 付錢記「轉出」，不再產生方向不明的「轉帳」通道。
-    paymentChannel: params.settleMethod === '轉帳' ? (isIncome ? '轉入' : '轉出') : params.settleMethod,
-    category: { l1, l2, l3: SETTLEMENT_L3 },
-    // 掛上特殊性質標記，畫面上一眼就看得出「這筆是還錢/收錢，不是消費」，
-    // 消費分析也會跟著 isOwnMoney 一起排除（見上面的說明）。
-    specialTag: {
-      type: params.sourceTagType || 'personal_loan',
-      counterparty: params.name,
-      note: '分帳結清',
-    },
-    confidence: 1,
-    isVerified: true,
-    isSplit: false,
-  };
-};
 
 // 一個品項（含套餐/組合類）的合計金額：本身有標單價就用本身的（單價×數量），
 // 沒有標單價但有子品項，就加總子品項裡「有標單價」的那些——子品項沒標單價的
